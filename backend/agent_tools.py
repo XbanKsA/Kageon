@@ -89,6 +89,12 @@ TOOLS = [
 
 TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
 
+# Only offered while Kageon is waiting for an answer ("Are you sure...?" / "Which one?"), for answers the
+# instant yes/no rules don't understand ("go on then, finish it").
+ANSWER_TOOL = tool("answer_question", "Answer the question you just asked the user, using their message.",
+                   {"approve": {"type": "boolean", "description": "true = yes / go ahead, false = no / cancel"},
+                    "choice": text("for 'which one?' questions: the option the user picked")}, ["approve"])
+
 # tool -> (old intent, {tool argument: intent field})
 SIMPLE = {
     "close_app": ("close_app", {"name": "target"}),
@@ -141,6 +147,9 @@ def to_intent(name: str, raw_args) -> dict | None:
         for arg, field_name in fields.items():
             p[field_name] = s(arg)
         return p
+    if name == "answer_question":
+        approve = a.get("approve") in (True, "true", "True", "yes")
+        return {**p, "intent": "confirm" if approve else "deny", "target": s("choice")}
     if name == "open":
         targets = _strings(a.get("targets"))
         return {**p, "intent": "open_app", "target": ", ".join(targets), "browser": s("browser")} if targets else None

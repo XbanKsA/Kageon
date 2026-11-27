@@ -56,6 +56,28 @@ class FakeLLM:
     async def capabilities(self, model):
         return ["completion", "vision", "thinking"] if model.startswith("qwen3") else ["completion"]
 
+    async def chat_tools(self, messages, tools, temperature=0.2, think=None):
+        """Plays the agent. First round: the matching rule becomes a tool call (an intent dict) or a plain
+        answer (a string). After a tool result comes back: answers with that result's text."""
+        self.calls.append(messages)
+        self.thinks.append(think)
+        if self.fail:
+            raise LLMError(self.fail)
+        if messages[-1]["role"] == "tool":
+            result = messages[-1]["content"].split("\n")[0]
+            return {"role": "assistant", "content": result.split(": ", 1)[-1]}
+        text = messages[-1]["content"].lower()
+        for key, value in self.rules.items():
+            if key in text:
+                if isinstance(value, str):
+                    return {"role": "assistant", "content": value}
+                call = intent_to_call(value)
+                if call is None:                      # "chat" / "unknown": a plain answer
+                    return {"role": "assistant", "content": value.get("reply", "")}
+                name, args = call
+                return {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]}
+        return {"role": "assistant", "content": "Hello!"}
+
     async def chat(self, messages, schema=None, temperature=0.2, think=None):
         self.calls.append(messages)
         self.thinks.append(think)
@@ -67,6 +89,27 @@ class FakeLLM:
                 return value if isinstance(value, str) else json.dumps(value)
         return json.dumps({"intent": "chat", "target": "", "reply": "Hello!", "confidence": 0.9})
 
+def intent_to_call(p: dict):
+    """An old-style test rule (intent dict) -> the (tool name, arguments) the model would send. None = no tool."""
+    from agent_tools import MEMORY, MOVE, POWER, ROUTINE, SIMPLE
+    i, g = p["intent"], lambda k: p.get(k, "")
+    for name, (intent, fields) in SIMPLE.items():
+        if intent == i:
+            return name, {arg: g(f) for arg, f in fields.items()}
+    if i in ("confirm", "deny"):
+        return "answer_question", {"approve": i == "confirm", "choice": g("target")}
+    if i in ("open_app", "open_url"):
+        return "open", {"targets": [t.strip() for t in g("target").split(",") if t.strip()], "browser": g("browser")}
+    back = lambda table: next(k for k, v in table.items() if v == i)
+    if i in POWER.values():
+        return "power", {"action": back(POWER)}
+    if i in MOVE.values():
+        return "move_or_copy", {"op": back(MOVE), "what": g("target"), "source": g("site"), "dest": g("dest")}
+    if i in MEMORY.values():
+        return "memory", {"action": back(MEMORY), "text": g("target")}
+    if i in ROUTINE.values():
+        return "routine", {"action": back(ROUTINE), "trigger": g("target"), "steps": p.get("steps", [])}
+    return None
 
 FAKE_APPS = [
     AppEntry("Google Chrome", "startapp", "Chrome"),

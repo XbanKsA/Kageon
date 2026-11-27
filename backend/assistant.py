@@ -1,16 +1,18 @@
 """
-Kageon assistant: natural language -> structured intent -> safe execution.
+Kageon assistant: natural language -> tools -> safe execution.
 
 Speed:
   * Simple, unambiguous commands ("open notepad", "open youtube in chrome", "close spotify",
     "volume up", "yes"/"no") are understood instantly by local rules -- no LLM round-trip.
-  * Everything else goes to the local Ollama model with a strict JSON schema.
+  * Everything else goes to the local Ollama model as an agent: it calls tools (agent_tools.py) in a loop,
+    sees each result, and decides the next step until it answers in plain text.
 
 Safety model (enforced in code, never left to the LLM):
-  * The LLM may only choose from a fixed list of intents (JSON-schema constrained output).
-  * Risky intents (close apps, sleep, shutdown, restart) ALWAYS require confirmation.
+  * The LLM can only ask for tools from a fixed list; every call runs through the same checked code.
+  * Risky actions (close apps, sleep, shutdown, restart, organize, big moves) ALWAYS require confirmation,
+    and a question to the user stops the loop.
   * Ambiguous app names return the candidates and ask which one -- no guessing.
-  * Low-confidence interpretations of actions are confirmed before running.
+  * File actions stay inside the allowed folders (files.py).
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Awaitable, Callable
-
+from agent_tools import ANSWER_TOOL, TOOLS, to_intent
 from files import FileError
 from executor import (SEARCH_SITES, ActionResult, AppEntry, Executor, normalize, resolve_browser,
                       resolve_search_site, resolve_site)
@@ -46,100 +48,21 @@ FILE_INTENTS = ("type_text", "create_folder", "move_files", "copy_files", "renam
                 "find_file", "undo", "list_folder")
 MEDIA_TARGETS = ["play_pause", "next", "previous", "stop", "mute", "volume_up", "volume_down"]
 
-INTENT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "intent": {"type": "string", "enum": INTENTS},
-        "target": {"type": "string"},
-        "browser": {"type": "string"},
-        "site": {"type": "string"},
-        "dest": {"type": "string"},
-        "steps": {"type": "array", "items": {"type": "string"}},
-        "reply": {"type": "string"},
-        "confidence": {"type": "number"},
-    },
-    "required": ["intent", "target", "browser", "site", "dest", "steps", "reply", "confidence"],
-}
+MEMORY_INTENTS = ("remember", "recall", "forget", "create_routine", "list_routines", "delete_routine")
+MAX_ROUNDS = 5          # model calls per request; stops a model that keeps calling tools forever
 
-SYSTEM_PROMPT = f"""You are Kageon, a concise, witty, helpful AI assistant that controls a Windows PC.
-Convert every user message into ONE JSON object: {{"intent", "target", "browser", "site", "dest", "steps", "reply", "confidence"}}.
-
-Intents:
-- chat: questions/conversation. "reply" = your full answer (max 3 short sentences, it will be spoken aloud).
-- open_app: open/launch/start programs or games. target = app name(s) exactly as said, comma-separated if several.
-- open_url: open websites (youtube, instagram, whatsapp web, any domain). target = site name(s) or domain(s),
-  comma-separated if several. If the user names a browser ("on chrome", "in edge"), put it in "browser".
-- close_app: close/quit/kill a program. target = app name.
-- web_search: search for something. target = the search query (WITHOUT words like "search for", "a video of").
-  site = where to search: "youtube" for videos, songs, music, trailers, tutorials, clips; "youtube music",
-  "spotify", "amazon", "github", "reddit", "maps", "images" when asked; otherwise "google".
-- play_media: play a song / video / music. target = what to play (e.g. "bad romance lady gaga").
-  site = "youtube" (default), "youtube music" or "spotify" if the user says so.
-- screen: the user asks about what is on their screen ("what's on my screen", "read this error", "what am I looking at").
-  target = their question.
-- remember: the user asks you to remember something. target = the fact, rewritten clearly (e.g. "My games are on D:\\Games").
-- recall: the user asks what you remember / know about them. target = topic or "".
-- forget: the user asks you to forget something. target = what to forget ("everything" to forget all).
-- create_routine: "when I say X, do A, B, C". target = the trigger phrase X; steps = each action as a short command,
-  e.g. ["open steam", "open discord", "gaming mode", "volume up"].
-- list_routines: the user asks which routines / shortcuts exist.
-- delete_routine: target = the routine's trigger phrase.
-- type_text: type on the keyboard. target = the EXACT text to type (keep the user's words, capitals and punctuation).
-  dest = the app to type in if the user names one ("notepad"), else "".
-- create_folder: target = the new folder's name. dest = where ("desktop", "documents", "downloads" or a folder name).
-- move_files / copy_files: target = what to move (a file or folder name, or a kind: "screenshots", "images", "pdfs",
-  "videos", "music", "documents", "zip files", "installers"). dest = the destination folder.
-  site = the folder to take them FROM if the user says one, else "".
-- rename_file: target = the current file or folder name, dest = the new name.
-- organize_folder: tidy a folder by sorting its files into folders by type. target = the folder ("desktop" if not said).
-- find_file: the user looks for a file or folder on their PC. target = its name (without "my").
-- list_folder: the user asks what is inside a folder ("what's in my downloads", "what does the GFX Pack folder
-  contain"). target = the folder name.
-- undo: undo the last file change ("undo that", "put it back"). target = "".
-- media_control: target is one of {MEDIA_TARGETS}.
-- system_stats: user asks about CPU / GPU / RAM / performance / temperature.
-- lock_pc, sleep_pc, shutdown_pc, restart_pc, cancel_shutdown: target = "".
-- confirm / deny: the user answers yes / no to a question you just asked.
-- set_mode: switch your AI mode. target = "gaming", "normal" or "auto".
-- model_info: the user asks which AI model / mode you are using.
-- unknown: the request is unclear or impossible. "reply" = a short clarifying question.
-
-Rules:
-- "browser" is "" unless the user explicitly names a browser. Never put the browser in "target".
-- "site" and "dest" are "" and "steps" is [] unless the intent uses them.
+SYSTEM_PROMPT = """You are Kageon, a concise, witty, helpful AI assistant that controls the user's Windows PC.
+- Use the tools to act on the PC. When a task needs several steps, call the tools one after another and use
+  their results to decide the next step.
+- Only call a tool when the user asks for that action. Never invent names, files or folders; if the request
+  is unclear, ask one short question instead.
+- A tool result that starts with "Failed:" means it did not work: say so briefly, never pretend it worked.
+- Questions and conversation need no tool: just answer. Follow-ups ("what does that mean?", "what did you
+  type?") are about the previous messages.
+- When you are done, answer in plain text: 1-3 short sentences, no markdown, lists or emojis (it is spoken aloud).
+- Never start with a greeting ("Hey", "Hi") or the user's name.
 - Facts listed under "What you remember about the user" are true; use them when relevant.
-- "reply" for actions = a very short spoken acknowledgement.
-- Never start a reply with a greeting ("Hey", "Hi") or the user's name; just answer.
-- Follow-ups ("what does that mean?", "explain more", "what did you type?") are about the previous messages:
-  answer from them with intent "chat" instead of asking what the user means.
-- Always write "reply" in the SAME language the user used (Arabic -> Arabic, English -> English).
-- confidence = 0..1, how sure you are about the intent and target. Never invent targets.
-- Only output the JSON object.
-
-Examples:
-User: open chrome -> {{"intent":"open_app","target":"chrome","browser":"","site":"","dest":"","steps":[],"reply":"Opening Chrome.","confidence":0.97}}
-User: open youtube, instagram and whatsapp on google chrome -> {{"intent":"open_url","target":"youtube, instagram, whatsapp","browser":"chrome","site":"","dest":"","steps":[],"reply":"Opening them in Chrome.","confidence":0.95}}
-User: افتح يوتيوب في كروم -> {{"intent":"open_url","target":"youtube","browser":"chrome","site":"","dest":"","steps":[],"reply":"جاري فتح يوتيوب.","confidence":0.95}}
-User: افتح سبوتيفاي -> {{"intent":"open_app","target":"سبوتيفاي","browser":"","site":"","dest":"","steps":[],"reply":"جاري فتح سبوتيفاي.","confidence":0.95}}
-User: search for the weather in riyadh -> {{"intent":"web_search","target":"weather in riyadh","browser":"","site":"google","dest":"","steps":[],"reply":"Searching.","confidence":0.95}}
-User: search for bad romance by lady gaga -> {{"intent":"web_search","target":"bad romance lady gaga","browser":"","site":"youtube","dest":"","steps":[],"reply":"Searching YouTube.","confidence":0.9}}
-User: search for a cat video -> {{"intent":"web_search","target":"cat","browser":"","site":"youtube","dest":"","steps":[],"reply":"Searching YouTube for cat videos.","confidence":0.9}}
-User: play shape of you on spotify -> {{"intent":"play_media","target":"shape of you","browser":"","site":"spotify","dest":"","steps":[],"reply":"Playing it on Spotify.","confidence":0.95}}
-User: can you see what's on my screen -> {{"intent":"screen","target":"what's on my screen","browser":"","site":"","dest":"","steps":[],"reply":"Let me look.","confidence":0.95}}
-User: remember that my games are on the D drive -> {{"intent":"remember","target":"My games are on the D drive","browser":"","site":"","dest":"","steps":[],"reply":"Got it.","confidence":0.95}}
-User: when I say gaming time open steam and discord and switch to gaming mode -> {{"intent":"create_routine","target":"gaming time","browser":"","site":"","dest":"","steps":["open steam","open discord","gaming mode"],"reply":"Routine saved.","confidence":0.95}}
-User: turn the volume up -> {{"intent":"media_control","target":"volume_up","browser":"","site":"","dest":"","steps":[],"reply":"Volume up.","confidence":0.95}}
-User: how hot is my gpu -> {{"intent":"system_stats","target":"","browser":"","site":"","dest":"","steps":[],"reply":"Checking.","confidence":0.9}}
-User: shut down the computer -> {{"intent":"shutdown_pc","target":"","browser":"","site":"","dest":"","steps":[],"reply":"Shutting down.","confidence":0.95}}
-User: type Hello Sara, see you at 5! in notepad -> {{"intent":"type_text","target":"Hello Sara, see you at 5!","browser":"","site":"","dest":"notepad","steps":[],"reply":"Typing it in Notepad.","confidence":0.95}}
-User: move my screenshots from downloads to pictures -> {{"intent":"move_files","target":"screenshots","browser":"","site":"downloads","dest":"pictures","steps":[],"reply":"Moving them.","confidence":0.92}}
-User: rename budget to budget 2026 -> {{"intent":"rename_file","target":"budget","browser":"","site":"","dest":"budget 2026","steps":[],"reply":"Renaming it.","confidence":0.9}}
-User: clean up my desktop -> {{"intent":"organize_folder","target":"desktop","browser":"","site":"","dest":"","steps":[],"reply":"Let me sort it.","confidence":0.93}}
-User: where did I put my cv -> {{"intent":"find_file","target":"cv","browser":"","site":"","dest":"","steps":[],"reply":"Looking for it.","confidence":0.92}}
-User: who wrote hamlet -> {{"intent":"chat","target":"","browser":"","site":"","dest":"","steps":[],"reply":"William Shakespeare wrote Hamlet.","confidence":0.99}}
-User: do the thing -> {{"intent":"unknown","target":"","browser":"","site":"","dest":"","steps":[],"reply":"Which thing would you like me to do?","confidence":0.2}}
-"""
-
+- Reply in the same language the user used."""
 # ------------------------------------------------------------------ language helpers
 
 _ARABIC = re.compile(r"[؀-ۿ]")
@@ -530,9 +453,7 @@ class Assistant:
         if self.memory:                             # pick up the conversation where it left off
             for ex in self.memory.recent_exchanges(history_turns):
                 self.history += [{"role": "user", "content": ex["user_text"]},
-                                 {"role": "assistant", "content": json.dumps(
-                                     {"intent": ex["intent"] or "chat", "target": "", "browser": "", "site": "",
-                                      "steps": [], "reply": ex["reply"], "confidence": 1.0}, ensure_ascii=False)}]
+                                 {"role": "assistant", "content": ex["reply"]}]
 
     # ---------------- public API
     def add_listener(self, fn: Listener) -> None:
@@ -640,38 +561,110 @@ class Assistant:
                 log.info("Fast intent: %s target=%r browser=%r", fast["intent"], fast["target"], fast["browser"])
                 return self._via(await asyncio.to_thread(self._dispatch, text, source, lang, fast), "rules")
 
-        # 7) ask the local LLM for a structured intent ("think about it" turns thinking on for this request)
-        think = wants_thinking(text)
-        t0 = time.perf_counter()
-        try:
-            raw = await self.llm.chat(self._messages(text, pend, think), schema=INTENT_SCHEMA, think=think or None)
-        except LLMError as exc:
-            return self._via(self._response(text, source, lang, "unknown", "", msg("llm_down", lang, err=str(exc)), "error"), "llm")
-        log.info("LLM (%s%s) answered in %.2fs", self.llm.model, ", thinking" if think else "", time.perf_counter() - t0)
-        parsed = self._parse(raw)
-        if parsed is None:
-            log.warning("Unparseable LLM output: %r", raw[:300])
-            return self._via(self._response(text, source, lang, "unknown", "", msg("unclear", lang), "failed"), "llm")
+        # 7) everything else: the model works on it with tools (the agent loop)
+        return self._via(await self._agent(text, source, lang, pend), "llm")
 
-        log.info("Intent: %s target=%r browser=%r conf=%.2f (%s)", parsed["intent"], parsed["target"],
-                 parsed["browser"], parsed["confidence"], source)
-        if parsed["intent"] == "set_mode":
-            mode = normalize(parsed["target"])
-            mode = next((m for m in MODE_WORDS if m in mode), None)
+    # ================================================================ the agent loop (check 7)
+    async def _agent(self, text: str, source: str, lang: str, pend: Pending | None) -> dict:
+        """Let the model call tools in a loop until it answers in plain text."""
+        think = wants_thinking(text)                  # "think about it" turns thinking on for this request
+        messages = self._messages(text, pend, think)
+        tools = TOOLS + [ANSWER_TOOL] if pend else TOOLS
+        results: list[dict] = []                      # the response of every tool call that ran
+        ran: dict[str, dict] = {}                     # the same call twice in one request runs only once
+        t0 = time.perf_counter()
+        for _ in range(MAX_ROUNDS):
+            try:
+                reply = await self.llm.chat_tools(messages, tools, think=think or None)
+            except LLMError as exc:
+                return self._response(text, source, lang, "unknown", "", msg("llm_down", lang, err=str(exc)), "error")
+            calls = reply.get("tool_calls") or []
+            messages.append({"role": "assistant", "content": reply.get("content") or "", "tool_calls": calls})
+            if not calls:                             # plain text = the model is done
+                log.info("Agent (%s%s) answered in %.2fs after %d tool call(s)", self.llm.model,
+                         ", thinking" if think else "", time.perf_counter() - t0, len(results))
+                return self._agent_reply(text, source, lang, results, reply.get("content") or "", think)
+            for call in calls:
+                fn = call.get("function") or {}
+                name, args = str(fn.get("name") or ""), fn.get("arguments") or {}
+                key = name + json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+                if key in ran:
+                    content = "Already done earlier in this request. " + self._tool_result(ran[key])
+                else:
+                    resp = await self._run_tool(text, source, lang, name, args, think)
+                    if resp is None:
+                        content = (f"Error: {name}({json.dumps(args, ensure_ascii=False, default=str)}) is not a valid "
+                                   "tool call. Check the tool's name and its allowed values.")
+                    else:
+                        ran[key] = resp
+                        results.append(resp)
+                        if resp["status"] in ("needs_confirmation", "needs_choice", "chat", "error"):
+                            return self._stop_reply(resp, results)   # a question for the user, or already the answer
+                        content = self._tool_result(resp)
+                messages.append({"role": "tool", "tool_name": name, "content": content})
+        log.warning("Agent stopped after %d rounds without a final answer", MAX_ROUNDS)
+        return self._agent_reply(text, source, lang, results, "", think)
+
+    async def _run_tool(self, text: str, source: str, lang: str, name: str, args, think: bool) -> dict | None:
+        """One tool call -> the same safety-checked code the old intents used. None = not a valid call."""
+        p = to_intent(name, args)
+        if p is None:
+            log.warning("Invalid tool call: %s(%s)", name, args)
+            return None
+        log.info("Tool: %s -> %s target=%r", name, p["intent"], p["target"])
+        return await self._run_intent(text, source, lang, p, think)
+
+    async def _run_intent(self, text: str, source: str, lang: str, p: dict, think: bool = False) -> dict:
+        intent = p["intent"]
+        if intent == "set_mode":
+            mode = next((m for m in MODE_WORDS if m in normalize(p["target"])), None)
             if mode:
-                return self._via(await self._set_mode(text, source, lang, mode), "llm")
-            parsed["intent"] = "unknown"
-        if parsed["intent"] == "model_info":
-            return self._via(self._model_info(text, source, lang), "llm")
-        if parsed["intent"] == "screen":
-            return self._via(await self._look_at_screen(text, source, lang, parsed["target"] or text, think), "vision")
-        if parsed["intent"] in ("remember", "recall", "forget", "create_routine", "list_routines", "delete_routine"):
-            return self._via(await self._memory_intent(text, source, lang, parsed), "llm")
-        resp = await asyncio.to_thread(self._dispatch, text, source, lang, parsed)
+                return await self._set_mode(text, source, lang, mode)
+            return self._response(text, source, lang, intent, p["target"], msg("unclear", lang), "failed")
+        if intent == "screen":
+            return await self._look_at_screen(text, source, lang, p["target"] or text, think)
+        if intent in MEMORY_INTENTS:
+            return await self._memory_intent(text, source, lang, p)
+        return await asyncio.to_thread(self._dispatch, text, source, lang, p)
+
+    @staticmethod
+    def _tool_result(resp: dict) -> str:
+        """A tool's outcome, written for the model to read."""
+        label = {"done": "Done", "failed": "Failed", "cancelled": "Cancelled",
+                 "needs_clarification": "Needs more information"}.get(resp["status"], resp["status"])
+        out = f"{label}: {resp['reply']}"
+        data = resp.get("data") or {}
+        if data.get("dirs") or data.get("files"):      # list_folder: give the model the real names
+            out += (f"\nFolders: {', '.join(data.get('dirs', [])[:40]) or 'none'}"
+                    f"\nFiles: {', '.join(data.get('files', [])[:40]) or 'none'}")
+        return out
+
+    @staticmethod
+    def _stop_reply(resp: dict, results: list[dict]) -> dict:
+        """The loop stops here (a question or a final answer); say what was already done before it."""
+        before = [r["reply"] for r in results[:-1] if r["status"] == "done" and r["reply"]]
+        if before:
+            resp["reply"] = " ".join(before + [resp["reply"]])
+        return resp
+
+    def _agent_reply(self, text: str, source: str, lang: str, results: list[dict], answer: str, think: bool) -> dict:
+        """The model's final words become the reply; the tools' outcomes decide the status."""
+        answer = clean_for_speech(answer)
+        if not results:
+            resp = self._response(text, source, lang, "chat", "", answer or msg("unclear", lang),
+                                  "chat" if answer else "failed")
+        else:
+            data: dict = {}
+            for r in results:
+                data.update(r.get("data") or {})
+            data["tools"] = [{"intent": r["intent"], "target": r["target"], "status": r["status"]} for r in results]
+            last = results[-1]
+            status = "done" if any(r["status"] == "done" for r in results) else last["status"]
+            reply = answer or " ".join(r["reply"] for r in results if r["reply"])
+            resp = self._response(text, source, lang, last["intent"], last["target"], reply, status, data=data)
         if think:
             resp["data"]["thinking"] = True
-        return self._via(resp, "llm")
-
+        return resp
     # ================================================================ screen
     async def _look_at_screen(self, text: str, source: str, lang: str, question: str, think: bool) -> dict:
         R = lambda reply, status, **kw: self._response(text, source, lang, "screen", "", reply, status, **kw)
@@ -867,12 +860,12 @@ class Assistant:
                                               "Use this for anything about today, the date, the day or the time."},
                 *self._memory_context(text), *self.history]
         if think:
-            msgs.append({"role": "system", "content": "The user asked you to think carefully. For chat answers, "
-                         "\"reply\" may be up to 8 sentences of careful, well-reasoned analysis."})
+            msgs.append({"role": "system", "content": "The user asked you to think carefully. Your final answer "
+                         "may be up to 8 sentences of careful, well-reasoned analysis."})
         if pend:
             msgs.append({"role": "system", "content":
-                         f'You just asked the user: "{pend.question}". If the reply agrees, use intent "confirm"; '
-                         f'if it refuses, use intent "deny"; if it is a different request, handle it normally.'})
+                         f'You just asked the user: "{pend.question}". If their message answers that question, '
+                         'call answer_question; if it is a different request, handle it normally.'})
         msgs.append({"role": "user", "content": text})
         return msgs
 
@@ -881,42 +874,9 @@ class Assistant:
         so follow-ups like "what does that mean?" or "what did you type?" have something to refer to."""
         if not resp.get("reply") or resp.get("status") == "error":
             return
-        said = {"intent": resp.get("intent") or "chat", "target": resp.get("target") or "", "browser": "", "site": "",
-                "dest": "", "steps": [], "reply": resp["reply"], "confidence": 1.0}
-        self.history += [{"role": "user", "content": text},
-                         {"role": "assistant", "content": json.dumps(said, ensure_ascii=False)}]
+        self.history += [{"role": "user", "content": text}, {"role": "assistant", "content": resp["reply"]}]
         self.history = self.history[-self.history_turns * 2:]
 
-    @staticmethod
-    def _parse(raw: str) -> dict | None:
-        data = None
-        try:
-            data = json.loads(raw)
-        except Exception:
-            m = re.search(r"\{.*\}", raw or "", re.S)
-            if m:
-                try:
-                    data = json.loads(m.group(0))
-                except Exception:
-                    data = None
-        if not isinstance(data, dict):
-            return None
-        intent = str(data.get("intent", "unknown")).strip().lower()
-        if intent not in INTENTS:
-            intent = "unknown"
-        try:
-            conf = float(data.get("confidence", 0.5))
-        except (TypeError, ValueError):
-            conf = 0.5
-        steps = data.get("steps") or []
-        if not isinstance(steps, list):
-            steps = [str(steps)]
-        return {"intent": intent, "target": str(data.get("target") or "").strip(),
-                "browser": str(data.get("browser") or "").strip(),
-                "site": str(data.get("site") or "").strip(),
-                "dest": str(data.get("dest") or "").strip(),
-                "steps": [str(x).strip() for x in steps if str(x).strip()][:12],
-                "reply": str(data.get("reply") or "").strip(), "confidence": max(0.0, min(conf, 1.0))}
 
     # ---------------- fast rules
     def _is_known_target(self, name: str) -> bool:
