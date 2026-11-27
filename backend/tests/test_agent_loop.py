@@ -1,0 +1,144 @@
+"""The agent loop (check 7 in Assistant._handle): the model calls tools, sees the results, and answers."""
+import pytest
+
+from assistant import MAX_ROUNDS, Assistant
+from conftest import FakeLLM
+from executor import Executor
+from files import FileManager
+from telemetry import TelemetryCollector
+
+
+class ScriptedLLM(FakeLLM):
+    """Plays a model that follows a script: each round is a list of (tool, arguments), or a string = the answer."""
+
+    def __init__(self, rounds):
+        super().__init__()
+        self.rounds = list(rounds)
+        self.tools_offered = []
+
+    async def chat_tools(self, messages, tools, temperature=0.2, think=None):
+        self.calls.append(messages)
+        self.tools_offered.append({t["function"]["name"] for t in tools})
+        step = self.rounds.pop(0) if self.rounds else "Done."
+        if isinstance(step, str):
+            return {"role": "assistant", "content": step}
+        return {"role": "assistant", "content": "",
+                "tool_calls": [{"function": {"name": n, "arguments": a}} for n, a in step]}
+
+
+def tool_results(messages):
+    """What the model was told about its tool calls."""
+    return [m["content"] for m in messages if m["role"] == "tool"]
+
+
+@pytest.fixture
+def make(fake_index):
+    def _make(rounds, files=None):
+        ex = Executor(dry_run=True, app_index=fake_index, files=files)
+        ex.find_processes = lambda q: {"Discord.exe": [5]}
+        llm = ScriptedLLM(rounds)
+        return Assistant(llm, ex, TelemetryCollector(), confirm_timeout=60), llm
+    return _make
+
+
+async def test_several_tools_one_after_another(make):
+    a, llm = make([[("open", {"targets": ["discord"]})],
+                   [("media_control", {"action": "volume_up"})],
+                   "Discord is open and it's louder."])
+    r = await a.handle_text("get discord going and make it louder")
+    assert r["status"] == "done" and r["reply"] == "Discord is open and it's louder."
+    assert [t["intent"] for t in r["data"]["tools"]] == ["open_app", "media_control"]
+    assert len(llm.calls) == 3
+    assert tool_results(llm.calls[-1]) == ["Done: Opening Discord.", "Done: Volume up."]
+
+
+async def test_looks_in_a_folder_then_moves_by_what_it_saw(make, tmp_path):
+    roots = {n: tmp_path / n for n in ("downloads", "documents")}
+    for folder in roots.values():
+        folder.mkdir()
+    for f in ("cv.pdf", "report.pdf", "cat.png"):
+        (roots["downloads"] / f).write_text(f)
+    files = FileManager(roots=roots, journal_path=tmp_path / "journal.json")
+    a, llm = make([[("list_folder", {"folder": "downloads"})],
+                   [("move_or_copy", {"op": "move", "what": "pdfs", "source": "downloads", "dest": "documents"})],
+                   "Moved your two PDFs to Documents."], files=files)
+    r = await a.handle_text("what's in my downloads? put the pdfs in documents")
+    assert "cv.pdf" in tool_results(llm.calls[1])[0]            # the model saw the real file names
+    assert r["status"] == "needs_confirmation"                  # moving 2 files asks first, and the loop stops
+    assert len(llm.calls) == 2
+    r = await a.handle_text("yes")
+    assert r["status"] == "done" and sorted(p.name for p in roots["documents"].iterdir()) == ["cv.pdf", "report.pdf"]
+
+
+async def test_a_question_stops_the_loop_and_says_what_was_done(make):
+    a, llm = make([[("open", {"targets": ["spotify"]}), ("close_app", {"name": "discord"})], "never reached"])
+    r = await a.handle_text("put spotify on and get rid of discord")
+    assert r["status"] == "needs_confirmation" and r["pending_id"]
+    assert r["reply"] == "Opening Spotify. Are you sure you want to close Discord?"
+    assert len(llm.calls) == 1
+
+
+async def test_odd_answer_to_a_question_uses_answer_question(make):
+    a, llm = make([[("close_app", {"name": "discord"})],
+                   [("answer_question", {"approve": True})], "Closed it."])
+    await a.handle_text("shut discord down for me")
+    assert "answer_question" not in llm.tools_offered[0]        # only offered while a question is waiting
+    r = await a.handle_text("go on then, finish it")
+    assert "answer_question" in llm.tools_offered[1]
+    assert r["status"] == "done" and r["reply"] == "Closed it."
+    assert not a.has_pending()
+
+
+async def test_invalid_tool_call_is_reported_not_run(make):
+    a, llm = make([[("format_disk", {"drive": "C"})], [("power", {"action": "explode"})], "I can't do that."])
+    r = await a.handle_text("wipe my drive")
+    assert r["status"] == "chat" and r["reply"] == "I can't do that."
+    errors = tool_results(llm.calls[-1])
+    assert len(errors) == 2 and all(e.startswith("Error:") for e in errors)
+
+
+async def test_the_same_call_runs_only_once(make):
+    a, llm = make([[("open", {"targets": ["spotify"]})], [("open", {"targets": ["spotify"]})], "Opened."])
+    r = await a.handle_text("spotify please")
+    assert len(r["data"]["tools"]) == 1
+    assert tool_results(llm.calls[-1])[1].startswith("Already done")
+
+
+async def test_round_limit(make):
+    a, llm = make([[("system_stats", {})]] * 10)                 # a model that never stops calling tools
+    r = await a.handle_text("keep going forever")
+    assert len(llm.calls) == MAX_ROUNDS
+    assert r["status"] == "done" and r["reply"]                 # still answers with what the tools said
+
+
+async def test_no_answer_and_no_tools_is_a_failure(make):
+    a, _ = make([""])
+    r = await a.handle_text("hmm")
+    assert r["status"] == "failed" and r["reply"]
+
+
+async def test_failed_tool_is_failed(make):
+    a, llm = make([[("open", {"targets": ["photoshop"]})], "I couldn't find Photoshop."])
+    r = await a.handle_text("fire up photoshop")
+    assert r["status"] == "failed"
+    assert tool_results(llm.calls[-1])[0].startswith("Failed:")
+
+
+async def test_history_is_plain_text(make):
+    a, llm = make(["Shakespeare wrote it.", "Around 1600."])
+    await a.handle_text("who wrote hamlet?")
+    await a.handle_text("when?")
+    sent = llm.calls[-1]
+    assert {"role": "assistant", "content": "Shakespeare wrote it."} in sent
+    assert not any(m["role"] == "assistant" and m["content"].startswith("{") for m in sent)
+
+
+async def test_llm_down(make):
+    a, llm = make([])
+
+    async def boom(*args, **kwargs):
+        from llm import LLMError
+        raise LLMError("Ollama is not running")
+    llm.chat_tools = boom
+    r = await a.handle_text("tell me a joke")
+    assert r["status"] == "error" and "Ollama is not running" in r["reply"]

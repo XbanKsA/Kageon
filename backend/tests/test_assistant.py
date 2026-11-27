@@ -102,14 +102,6 @@ async def test_close_app_not_running(make):
     r = await j.handle_text("close someappthatdoesnotexist")
     assert r["status"] == "failed"
 
-
-async def test_low_confidence_action_needs_confirmation(make):
-    j, _ = make({"music": intent("media_control", "play_pause", "Playing.", conf=0.3)})
-    r = await j.handle_text("music maybe")
-    assert r["status"] == "needs_confirmation"
-    assert (await j.handle_text("ok"))["status"] == "done"
-
-
 async def test_safe_actions(make):
     j, _ = make({
         "youtube": intent("open_url", "youtube.com", "Opening YouTube."),
@@ -133,20 +125,6 @@ async def test_system_stats(make):
     j, _ = make({"cpu": intent("system_stats")})
     r = await j.handle_text("how is my cpu")
     assert r["status"] == "done" and "CPU is at" in r["reply"] and "telemetry" in r["data"]
-
-
-async def test_invented_intent_is_rejected(make):
-    j, _ = make({"format": {"intent": "format_disk", "target": "C:", "reply": "ok", "confidence": 1}})
-    r = await j.handle_text("format my drive")
-    assert r["status"] == "needs_clarification"
-
-
-async def test_garbage_llm_output(make):
-    j, _ = make({"hi": "this is not json at all"})
-    assert (await j.handle_text("hi"))["status"] == "failed"
-    j2, _ = make({"hi": 'Sure! {"intent":"chat","target":"","reply":"Hey","confidence":1} hope it helps'})
-    assert (await j2.handle_text("hi"))["reply"] == "Hey"
-
 
 async def test_ollama_down(make):
     j, _ = make(fail="Ollama is not running (start the Ollama app).")
@@ -216,7 +194,8 @@ async def test_mix_apps_and_sites(make):
 async def test_open_unknown_thing_goes_to_llm(make):
     j, llm = make({"door": intent("unknown", reply="I can't open doors.")})
     r = await j.handle_text("open the door")
-    assert len(llm.calls) == 1 and r["status"] == "needs_clarification"
+    assert len(llm.calls) == 1 # answered in one round, no tool ran
+    assert r["status"] == "chat" and r["reply"] == "I can't open doors."
 
 
 @pytest.mark.parametrize("answer", ["Yes.", "Yes, close it.", "Yeah, do it.", "yes please", "Sure!", "OK",
@@ -269,8 +248,9 @@ async def test_fast_media_and_elapsed(make):
 async def test_fast_path_can_be_disabled(make):
     j, llm = make({"notepad": intent("open_app", "notepad")})
     j.fast_commands = False
-    await j.handle_text("open notepad")
-    assert len(llm.calls) == 1
+    r = await j.handle_text("open notepad")
+    assert len(llm.calls) == 2  # round 1: the tool call, round 2: the answer
+    assert r["status"] == "done" and r["data"]["app"]["name"] == "Notepad"
 
 
 async def test_speech_without_commas(make):
@@ -391,7 +371,7 @@ async def test_search_song_via_llm_uses_youtube(make):
     j, llm = make({"bad romance": {"intent": "web_search", "target": "bad romance lady gaga", "browser": "",
                                     "site": "youtube", "steps": [], "reply": "", "confidence": 0.9}})
     r = await j.handle_text("search for bad romance by lady gaga")
-    assert len(llm.calls) == 1
+    assert len(llm.calls) == 2 
     assert r["data"]["url"] == "https://www.youtube.com/results?search_query=bad+romance+lady+gaga"
 
 

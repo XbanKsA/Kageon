@@ -129,8 +129,8 @@ def fake_index():
     idx = AppIndex()
     idx.entries = list(FAKE_APPS)
     idx.last_refresh = 1e12  # never stale
+    idx.refresh = lambda: len(idx.entries)   # never rescan the real Start menu during tests
     return idx
-
 
 @pytest.fixture
 def dry_executor(fake_index):
