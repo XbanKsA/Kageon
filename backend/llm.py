@@ -10,7 +10,6 @@ import logging
 
 import httpx
 
-from asyncio import tools
 
 log = logging.getLogger("llm")
 
