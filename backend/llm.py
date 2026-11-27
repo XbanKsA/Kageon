@@ -10,6 +10,8 @@ import logging
 
 import httpx
 
+from asyncio import tools
+
 log = logging.getLogger("llm")
 
 
@@ -112,7 +114,15 @@ class OllamaClient:
                    think: bool | None = None) -> str:
         """Send a chat request to the current model. Messages may include "images": [base64] for vision."""
         async with self.lock:
-            return await self._chat(messages, schema, temperature, think)
+            message = await self._chat(messages, schema, temperature, think)
+        return message.get("content", "")
+    
+    async def chat_tools(self, messages: list[dict], tools: list[dict], temperature: float = 0.2,
+                         think: bool | None = None) -> dict:
+        """Like chat(), but the model may ask to use tools. Returns the whole message:
+        {"role": "assistant", "content": "...", "tool_calls": [{"function": {"name", "arguments"}}]}"""
+        async with self.lock:
+            return await self._chat(messages, None, temperature, think, tools)
 
     async def _chat(self, messages, schema, temperature, think) -> str:
         model = self.model
@@ -126,6 +136,8 @@ class OllamaClient:
         }
         if schema is not None:
             payload["format"] = schema   # Ollama structured outputs (JSON schema)
+        if tools:
+            payload["tools"] = tools 
         # only send "think" to models that support it (older models reject the field)
         if "thinking" in await self.capabilities(model):
             payload["think"] = bool(think)
@@ -141,4 +153,4 @@ class OllamaClient:
             raise LLMError(f"Model '{model}' is not installed. Run: ollama pull {model}")
         if r.status_code >= 400:
             raise LLMError(f"Ollama error {r.status_code}: {r.text[:200]}")
-        return r.json().get("message", {}).get("content", "")
+        return r.json().get("message") or {}
