@@ -142,3 +142,13 @@ async def test_llm_down(make):
     llm.chat_tools = boom
     r = await a.handle_text("tell me a joke")
     assert r["status"] == "error" and "Ollama is not running" in r["reply"]
+    
+
+async def test_a_bug_ends_in_an_error_reply_not_silence(make):
+    a, llm = make([])
+
+    async def bug(*args, **kwargs):
+        raise TypeError("something in the code is wrong")
+    llm.chat_tools = bug
+    r = await a.handle_text("tell me a joke")          # must not raise
+    assert r["status"] == "error" and "log" in r["reply"]

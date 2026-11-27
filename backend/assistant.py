@@ -90,6 +90,8 @@ MESSAGES = {
     "cancelled": {"en": "Okay, cancelled.", "ar": "تم الإلغاء."},
     "no_pending": {"en": "There's nothing waiting for confirmation.", "ar": "لا يوجد شيء بانتظار التأكيد."},
     "expired": {"en": "That request expired. Please ask again.", "ar": "انتهت صلاحية الطلب، اطلبه مرة أخرى."},
+    "crashed": {"en": "Sorry, something went wrong on my side. The details are in my log.",
+                "ar": "عذراً، حدث خطأ داخلي. التفاصيل في السجل."},
     "llm_down": {"en": "My AI engine is unavailable: {err}", "ar": "محرك الذكاء الاصطناعي غير متاح: {err}"},
     "unclear": {"en": "Sorry, I didn't catch that. Could you rephrase?", "ar": "عذراً، لم أفهم. هل يمكنك إعادة الصياغة؟"},
     "bad_url": {"en": "That doesn't look like a valid website.", "ar": "هذا لا يبدو كموقع صحيح."},
@@ -473,7 +475,12 @@ class Assistant:
             if not text:
                 resp = self._response(text, source, "en", "unknown", "", msg("unclear", "en"), "failed")
             else:
-                resp = await self._handle(text, source)
+                try:
+                    resp = await self._handle(text, source)
+                except Exception:                       # a bug must end in a reply, never in silence
+                    log.exception("Request failed: %r", text)
+                    resp = self._via(self._response(text, source, detect_lang(text), "unknown", "",
+                                                     msg("crashed", detect_lang(text)), "error"), "error")
                 self._remember_response(text, resp)
         resp["elapsed_ms"] = int((time.perf_counter() - t0) * 1000)
         if self.memory and text:
@@ -488,11 +495,14 @@ class Assistant:
     async def confirm(self, pending_id: str, approve: bool, source: str = "tablet",
                       choice: int | None = None) -> dict:
         async with self._lock:
-            resp = await asyncio.to_thread(self._resolve_pending, pending_id, approve, source, choice, "")
+            try:
+                resp = await asyncio.to_thread(self._resolve_pending, pending_id, approve, source, choice, "")
+            except Exception:
+                log.exception("Confirmation failed")
+                resp = self._response("", source, "en", "confirm", "", msg("crashed", "en"), "error")
             self._remember_response("yes" if approve else "no", resp)
         await self._emit(resp)
         return resp
-
     # ---------------- internals
     async def _emit(self, resp: dict) -> None:
         for fn in list(self._listeners):

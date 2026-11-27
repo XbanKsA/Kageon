@@ -123,7 +123,7 @@ class OllamaClient:
         async with self.lock:
             return await self._chat(messages, None, temperature, think, tools)
 
-    async def _chat(self, messages, schema, temperature, think) -> str:
+    async def _chat(self, messages, schema, temperature, think, tools=None) -> dict:
         model = self.model
         think = self.think_default if think is None else think
         payload = {
