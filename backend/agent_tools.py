@@ -75,7 +75,8 @@ TOOLS = [
          {"folder": text("the folder, 'desktop' if the user doesn't say")}, ["folder"]),
     tool("undo_file_change", "Undo the last file change (move, copy, rename, organize)."),
     # ---- memory and routines
-    tool("memory", "Remember a fact about the user, recall what you remember, or forget something.",
+    tool("memory", "Save a fact the user tells you (only this tool saves it; saying 'got it' saves nothing), "
+                   "recall what you remember, or forget something.",
          {"action": choice(["remember", "recall", "forget"]),
           "text": text("remember: the fact, written clearly ('My games are on the D drive'); "
                        "recall: the topic or ''; forget: what to forget, or 'everything'")}, ["action"]),

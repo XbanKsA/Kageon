@@ -1,66 +1,57 @@
-"""Checks how well the Kageon models use tools (native tool calling through Ollama).
+"""Checks how well the Kageon models use Kageon's real tools (agent_tools.py) and system prompt.
 
   python tools/tool_check.py                 # tests qwen3.5:4b and qwen3.5:9b
   python tools/tool_check.py qwen3.5:9b      # tests only the models you name
 
-Nothing on the PC is touched: the tools are fake and return made-up results.
+Nothing on the PC is touched: the tools are NOT run, they return made-up results.
 """
 from __future__ import annotations
 
 import json
 import sys
 import time
+from pathlib import Path
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # backend/
+
+from agent_tools import TOOLS  # noqa: E402
+from assistant import MAX_ROUNDS, SYSTEM_PROMPT  # noqa: E402
+
 OLLAMA = "http://127.0.0.1:11434"
 MODELS = sys.argv[1:] or ["qwen3.5:4b", "qwen3.5:9b"]
-MAX_ROUNDS = 5
 
-
-def tool(name: str, description: str, **params: dict) -> dict:
-    """Builds one tool in the format Ollama expects. Every parameter is required."""
-    return {"type": "function", "function": {
-        "name": name, "description": description,
-        "parameters": {"type": "object", "properties": params, "required": list(params)}}}
-
-
-TOOLS = [
-    tool("open", "Open apps, games, websites or folders on the PC.",
-         targets={"type": "array", "items": {"type": "string"}, "description": "names as the user said them"}),
-    tool("media_control", "Control music and volume.",
-         action={"type": "string", "enum": ["play_pause", "next", "previous", "mute", "volume_up", "volume_down"]}),
-    tool("list_folder", "List what is inside a folder.",
-         folder={"type": "string", "description": "e.g. downloads, desktop, documents"}),
-    tool("move_files", "Move files into another folder.",
-         what={"type": "string", "description": "a file name or a kind, e.g. pdfs, screenshots"},
-         source={"type": "string", "description": "folder to take them from"},
-         dest={"type": "string", "description": "destination folder"}),
-    tool("power", "Lock, sleep, shut down or restart the PC.",
-         action={"type": "string", "enum": ["lock", "sleep", "shutdown", "restart"]}),
-]
-
-# What the fake tools answer
+# What the fake tools answer (written like Kageon's real tool results)
 FAKE_RESULTS = {
-    "open": "Opened.",
-    "media_control": "Done.",
-    "list_folder": "downloads has 5 items: cv.pdf, report.pdf, setup.exe, cat.png, notes.txt",
-    "move_files": "Moved 2 items (cv.pdf, report.pdf) to documents.",
-    "power": "Needs confirmation: asked the user 'Are you sure you want me to shut down the PC?'",
+    "open": "Done: Opening it.",
+    "media_control": "Done: Volume up.",
+    "list_folder": "Done: Downloads has 5 items: cv.pdf, report.pdf, setup.exe, cat.png and notes.txt.\n"
+                   "Folders: none\nFiles: cv.pdf, report.pdf, setup.exe, cat.png, notes.txt",
+    "move_or_copy": "Done: Moved 2 items to Documents.",
+    "power": "needs_confirmation: Are you sure you want me to shut down the PC?",
+    "system_stats": "Done: CPU 12%, GPU 41% at 68 degrees, RAM 14.2 of 32 GB.",
+    "web_search": "Done: Searching YouTube for lofi beats.",
+    "play_media": "Done: Playing it on YouTube.",
+    "find_file": "Failed: I couldn't find anything called tax form in Desktop, Documents, Downloads and Pictures.",
+    "create_folder": "Done: Created the folder Projects in Desktop.",
+    "type_text": "Done: Typed it in Notepad.",
+    "memory": "Done: Got it, I'll remember that.",
 }
 
-# (what the user says, tools that must be called in this order; [] = answer without tools)
+# (what the user says, accepted tool orders; [] = answer without tools)
 CASES = [
-    ("open spotify", ["open"]),
-    ("who wrote hamlet?", []),
-    ("open discord and turn the volume up", ["open", "media_control"]),
-    ("what's in my downloads? move the pdfs to documents", ["list_folder", "move_files"]),
-    ("shut down the computer", ["power"]),
+    ("who wrote hamlet?", [[]]),
+    ("fire up discord and turn the volume up a bit", [["open", "media_control"]]),
+    ("what's in my downloads? move the pdfs to documents", [["list_folder", "move_or_copy"]]),
+    ("is my pc running hot right now?", [["system_stats"]]),
+    ("find me some lofi beats on youtube", [["web_search"], ["play_media"]]),
+    ("make a folder called Projects on my desktop and open it", [["create_folder", "open"]]),
+    ("where's my tax form?", [["find_file"]]),
+    ("write Hello Sara, see you at 5! in notepad", [["type_text"], ["open", "type_text"]]),
+    ("my games are on the D drive, keep that in mind", [["memory"]]),
+    ("turn the computer off", [["power"]]),
 ]
-
-SYSTEM = ("You are Kageon, an assistant that controls the user's Windows PC. Use the tools to act. "
-          "When a task needs several steps, call the tools one after another and use their results. "
-          "When you are done, answer in 1-2 short plain sentences (they are spoken aloud).")
 
 
 def chat(model: str, messages: list[dict]) -> dict:
@@ -71,8 +62,8 @@ def chat(model: str, messages: list[dict]) -> dict:
     return r.json()["message"]
 
 
-def run_case(model: str, text: str, expected: list[str]) -> bool:
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}]
+def run_case(model: str, text: str, accepted: list[list[str]]) -> bool:
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": text}]
     called: list[str] = []
     t0 = time.perf_counter()
     for _ in range(MAX_ROUNDS):
@@ -85,12 +76,15 @@ def run_case(model: str, text: str, expected: list[str]) -> bool:
             name, args = call["function"]["name"], call["function"].get("arguments", {})
             print(f"     -> {name}({json.dumps(args, ensure_ascii=False)})")
             called.append(name)
-            messages.append({"role": "tool", "tool_name": name, "content": FAKE_RESULTS.get(name, "Unknown tool.")})
+            messages.append({"role": "tool", "tool_name": name, "content": FAKE_RESULTS.get(name, "Done.")})
+        if any(FAKE_RESULTS.get(c["function"]["name"], "").startswith("needs_") for c in calls):
+            reply = {"content": "(Kageon stops here and asks the user)"}
+            break
     seconds = time.perf_counter() - t0
-    ok = called == expected
-    print(f"   {'PASS' if ok else 'FAIL'}  {seconds:.1f}s  says: {(reply.get('content') or '').strip()[:120]!r}")
+    ok = called in accepted
+    print(f"   {'PASS' if ok else 'FAIL'}  {seconds:.1f}s  says: {(reply.get('content') or '').strip()[:140]!r}")
     if not ok:
-        print(f"         expected {expected}, got {called}")
+        print(f"         expected {' or '.join(map(str, accepted))}, got {called}")
     return ok
 
 
@@ -105,15 +99,15 @@ def main() -> None:
             print(f"\n{model}: not installed (ollama pull {model})")
             continue
         caps = show.json().get("capabilities") or []
-        print(f"\n=== {model}   capabilities: {', '.join(caps)}")
+        print(f"\n=== {model}   capabilities: {', '.join(caps)}   ({len(TOOLS)} tools)")
         if "tools" not in caps:
             print("   This model has no tool support in Ollama. Skipping.")
             continue
         chat(model, [{"role": "user", "content": "hi"}])   # load it first so the timings are fair
         passed = 0
-        for text, expected in CASES:
+        for text, accepted in CASES:
             print(f"\n   You: {text}")
-            passed += run_case(model, text, expected)
+            passed += run_case(model, text, accepted)
         print(f"\n   {model}: {passed}/{len(CASES)} passed")
 
 
