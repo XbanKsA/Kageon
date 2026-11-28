@@ -155,6 +155,15 @@ async def test_create_folder_keeps_capitals(kageon):
     r = await a.handle_text("Hey Kageon, create a folder called Game Clips in documents.")
     assert r["status"] == "done" and (roots["documents"] / "Game Clips").is_dir()
 
+async def test_two_actions_in_one_sentence_go_to_the_agent(kageon):
+    a, llm, roots = kageon
+    await a.handle_text("make a folder called Kageon Test on my desktop and open it")
+    assert len(llm.calls) == 1                                   # not grabbed by the instant folder rule
+    await a.handle_text("rename notes to Ideas and then move it to documents")
+    assert len(llm.calls) == 2 and (roots["desktop"] / "notes.txt").exists()
+    r = await a.handle_text("create a folder called Projects on my desktop")
+    assert len(llm.calls) == 2 and r["status"] == "done"         # one action is still instant
+
 
 async def test_rename_and_find(kageon):
     a, _, roots = kageon

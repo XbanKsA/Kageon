@@ -152,3 +152,30 @@ async def test_a_bug_ends_in_an_error_reply_not_silence(make):
     llm.chat_tools = bug
     r = await a.handle_text("tell me a joke")          # must not raise
     assert r["status"] == "error" and "log" in r["reply"]
+
+
+
+async def test_history_keeps_the_real_tool_calls(make):
+    a, llm = make([[("open", {"targets": ["discord"]})], "Discord is open.", "You asked me to open Discord."])
+    await a.handle_text("get discord going")
+    await a.handle_text("what did I just ask you?")
+    sent = llm.calls[-1]
+    called = [m for m in sent if m["role"] == "assistant" and m.get("tool_calls")]
+    assert called and called[0]["tool_calls"][0]["function"]["name"] == "open"
+    assert any(m["role"] == "tool" and m["content"] == "Done: Opening Discord." for m in sent)
+
+
+async def test_instant_rule_actions_go_into_history_as_tool_calls(make):
+    a, llm = make(["Volume went up."])
+    assert (await a.handle_text("volume up"))["via"] == "rules"           # no model involved
+    await a.handle_text("what did you just do?")
+    sent = llm.calls[-1]
+    assert any(m.get("tool_calls", [{}])[0].get("function", {}).get("name") == "media_control"
+               for m in sent if m["role"] == "assistant")
+
+
+async def test_a_question_goes_into_history_with_its_tool_call(make):
+    a, llm = make([[("close_app", {"name": "discord"})]])
+    await a.handle_text("shut discord down for me")
+    assert [m["role"] for m in a.history] == ["user", "assistant", "tool", "assistant"]
+    assert a.history[-1]["content"] == "Are you sure you want to close Discord?"

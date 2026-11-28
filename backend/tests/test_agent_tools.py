@@ -64,3 +64,14 @@ def test_bad_calls_are_rejected():
     assert to_intent("open", {"targets": []}) is None               # nothing to open
     assert to_intent("memory", {}) is None
     assert to_intent("list_folder", "not json")["target"] == ""      # broken arguments -> empty, never a crash
+    
+
+def test_tool_call_round_trip():
+    """intent -> tool call (for history) gives back the same tool the intent came from."""
+    from agent_tools import to_tool_call
+    for name, args in EXAMPLES.items():
+        p = to_intent(name, args)
+        call = to_tool_call(p["intent"], p["target"])
+        assert call is not None and call[0] == name, name
+    assert to_tool_call("open_app", "steam, youtube") == ("open", {"targets": ["steam", "youtube"]})
+    assert to_tool_call("chat") is None

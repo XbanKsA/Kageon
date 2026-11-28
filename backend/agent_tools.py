@@ -163,3 +163,19 @@ def to_intent(name: str, raw_args) -> dict | None:
     if name == "routine" and s("action") in ROUTINE:
         return {**p, "intent": ROUTINE[s("action")], "target": s("trigger"), "steps": _strings(a.get("steps"))}
     return None
+
+def to_tool_call(intent: str, target: str = "") -> tuple[str, dict] | None:
+    """The other way round: an intent that ran (e.g. through the instant rules) -> how it looks as a tool call.
+    Used for Kageon's history, so every past action appears there as a real tool call. None = not an action."""
+    for name, (i, fields) in SIMPLE.items():
+        if i == intent:
+            main = next((arg for arg, f in fields.items() if f == "target"), None)
+            return name, ({main: target} if main else {})
+    if intent == "open_app":
+        return "open", {"targets": _strings(target.split(","))}
+    for name, table, key, arg in (("power", POWER, "action", ""), ("move_or_copy", MOVE, "op", "what"),
+                                  ("memory", MEMORY, "action", "text"), ("routine", ROUTINE, "action", "trigger")):
+        for choice_, i in table.items():
+            if i == intent:
+                return name, {key: choice_, **({arg: target} if arg else {})}
+    return None

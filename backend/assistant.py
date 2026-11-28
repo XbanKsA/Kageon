@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Awaitable, Callable
-from agent_tools import ANSWER_TOOL, TOOLS, to_intent
+from agent_tools import ANSWER_TOOL, TOOLS, to_intent,to_tool_call
 from files import FileError
 from executor import (SEARCH_SITES, ActionResult, AppEntry, Executor, normalize, resolve_browser,
                       resolve_search_site, resolve_site)
@@ -300,6 +300,9 @@ FOLDER_RAW = re.compile(r"^(?:create|make|add)\s+(?:a\s+)?(?:new\s+)?folder\s+(?
                         r"(?:\s+(?:on|in|inside)\s+(?:my\s+|the\s+)?(?P<d>[^,]+?))?(?:\s+folder)?$", re.I)
 FOLDER_RAW2 = re.compile(r"^(?:create|make|add)\s+(?:a\s+)?(?:new\s+)?folder\s+(?:on|in|inside)\s+(?:my\s+|the\s+)?"
                          r"(?P<d>.+?)\s+(?:called|named)\s+(?P<t>.+?)$", re.I)
+# "... and open it" / "..., then move it": more than one action -> the agent loop handles it, not a single fast rule
+COMPOUND_RE = re.compile(r"(?:,|\band\b|\bthen\b)\s+(?:then\s+)?(?:also\s+)?(?:open|close|move|copy|rename|create|"
+                         r"make|delete|play|search|type|write|turn|put|launch|start|show|tell|organi[sz]e|clean)\b", re.I)
 RENAME_RAW = re.compile(r"^rename\s+(?:my\s+|the\s+)?(?P<t>.+?)\s+(?:to|as)\s+(?P<d>.+?)$", re.I)
 
 
@@ -452,13 +455,15 @@ class Assistant:
         self.fast_commands = fast_commands
         self.history: list[dict] = []
         self.history_turns = history_turns
+        self._last_turn: list[dict] | None = None
         self.pending: dict[str, Pending] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
         self._listeners: list[Listener] = []
         if self.memory:                             # pick up the conversation where it left off
             for ex in self.memory.recent_exchanges(history_turns):
-                self.history += [{"role": "user", "content": ex["user_text"]},
+                if (ex["intent"] or "chat") in ("chat", "unknown"):
+                    self.history += [{"role": "user", "content": ex["user_text"]},
                                  {"role": "assistant", "content": ex["reply"]}]
 
     # ---------------- public API
@@ -583,6 +588,7 @@ class Assistant:
         """Let the model call tools in a loop until it answers in plain text."""
         think = wants_thinking(text)                  # "think about it" turns thinking on for this request
         messages = self._messages(text, pend, think)
+        start = len(messages) - 1                     # this request's messages start here (kept for history)
         tools = TOOLS + [ANSWER_TOOL] if pend else TOOLS
         results: list[dict] = []                      # the response of every tool call that ran
         ran: dict[str, dict] = {}                     # the same call twice in one request runs only once
@@ -593,10 +599,14 @@ class Assistant:
             except LLMError as exc:
                 return self._response(text, source, lang, "unknown", "", msg("llm_down", lang, err=str(exc)), "error")
             calls = reply.get("tool_calls") or []
-            messages.append({"role": "assistant", "content": reply.get("content") or "", "tool_calls": calls})
+            said = {"role": "assistant", "content": reply.get("content") or ""}
+            if calls:
+                said["tool_calls"] = calls
+            messages.append(said)
             if not calls:                             # plain text = the model is done
                 log.info("Agent (%s%s) answered in %.2fs after %d tool call(s)", self.llm.model,
                          ", thinking" if think else "", time.perf_counter() - t0, len(results))
+                self._last_turn = messages[start:]
                 return self._agent_reply(text, source, lang, results, reply.get("content") or "", think)
             for call in calls:
                 fn = call.get("function") or {}
@@ -613,11 +623,17 @@ class Assistant:
                         ran[key] = resp
                         results.append(resp)
                         if resp["status"] in ("needs_confirmation", "needs_choice", "chat", "error"):
-                            return self._stop_reply(resp, results)   # a question for the user, or already the answer
+                            # a question for the user, or already the answer: stop here
+                            messages.append({"role": "tool", "tool_name": name, "content": self._tool_result(resp)})
+                            resp = self._stop_reply(resp, results)
+                            self._last_turn = messages[start:] + [{"role": "assistant", "content": resp["reply"]}]
+                            return resp
                         content = self._tool_result(resp)
                 messages.append({"role": "tool", "tool_name": name, "content": content})
         log.warning("Agent stopped after %d rounds without a final answer", MAX_ROUNDS)
-        return self._agent_reply(text, source, lang, results, "", think)
+        resp = self._agent_reply(text, source, lang, results, "", think)
+        self._last_turn = messages[start:] + [{"role": "assistant", "content": resp["reply"]}]
+        return resp
 
     async def _run_tool(self, text: str, source: str, lang: str, name: str, args, think: bool) -> dict | None:
         """One tool call -> the same safety-checked code the old intents used. None = not a valid call."""
@@ -811,6 +827,7 @@ class Assistant:
                     pending = r          # e.g. a step that needs "are you sure?"
         finally:
             self._in_routine = False
+            self._last_turn = None 
         replies = " ".join(x["reply"] for x in results if x["reply"])
         reply = msg("routine_running", lang, trigger=routine["display"]) + " " + replies
         status = pending["status"] if pending else ("done" if all(x["status"] in ("done", "chat") for x in results)
@@ -886,10 +903,26 @@ class Assistant:
     def _remember_response(self, text: str, resp: dict) -> None:
         """Every exchange goes into the short-term history -- also screen answers, typing, file actions --
         so follow-ups like "what does that mean?" or "what did you type?" have something to refer to."""
+        turn, self._last_turn = self._last_turn, None
         if not resp.get("reply") or resp.get("status") == "error":
             return
-        self.history += [{"role": "user", "content": text}, {"role": "assistant", "content": resp["reply"]}]
-        self.history = self.history[-self.history_turns * 2:]
+        self.history += turn or self._rules_turn(text, resp)
+        starts = [i for i, m in enumerate(self.history) if m["role"] == "user"]
+        if len(starts) > self.history_turns:          # keep whole requests, never half a tool exchange
+            self.history = self.history[starts[-self.history_turns]:]
+
+    def _rules_turn(self, text: str, resp: dict) -> list[dict]:
+        """A request the instant rules handled, written as if the model had done it with a tool.
+        Past actions must look like tool calls: if history only says "Opening Spotify.", the model
+        copies that and starts *saying* actions instead of doing them."""
+        turn = [{"role": "user", "content": text}]
+        call = to_tool_call(resp.get("intent", ""), resp.get("target", ""))
+        if call and resp.get("status") != "chat":
+            name, args = call
+            turn += [{"role": "assistant", "content": "",
+                      "tool_calls": [{"function": {"name": name, "arguments": args}}]},
+                     {"role": "tool", "tool_name": name, "content": self._tool_result(resp)}]
+        return turn + [{"role": "assistant", "content": resp["reply"]}]
 
 
     # ---------------- fast rules
@@ -975,7 +1008,10 @@ class Assistant:
         if m:
             return {"intent": "organize_folder", "target": m.group("t")}
         m = FOLDER_RAW2.match(raw) or FOLDER_RAW.match(raw)
-        if m:
+        if COMPOUND_RE.search(raw):
+            return None              # several actions in one sentence: let the agent do them one by one
+        m = FOLDER_RAW2.match(raw) or FOLDER_RAW.match(raw)
+        if m and (not m.group("d") or self.executor.files.resolve_folder(m.group("d")) is not None):
             return {"intent": "create_folder", "target": _strip_quotes(m.group("t")), "dest": m.group("d") or ""}
         m = RENAME_RAW.match(raw)
         if m:
