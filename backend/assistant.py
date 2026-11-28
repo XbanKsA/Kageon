@@ -58,8 +58,14 @@ CLAIM_RE = re.compile(
     r"|\b(?:opening|closing|shutting down|restarting|launching|playing|searching|moving|copying|typing|muting)\b"
     r"|\bi (?:just )?(?:opened|closed|turned|shut|restarted|locked|played|paused|searched|moved|copied|created|"
     r"renamed|organi[sz]ed|typed|launched|started|muted|deleted|saved|switched)\b", re.I)
-NUDGE = ("You answered without calling any tool, so nothing happened on the PC. If the user asked for an action, "
-         "call the tool(s) for it now. If they did not, answer again without saying you did anything.")
+# A final answer that promises more work ("I'll turn the volume up next") -- the answer is only spoken once
+# all the work is done, so a promise means a step was skipped
+PROMISE_RE = re.compile(
+    r"\b(?:i'?ll|i will|i'?m going to|let me)\s+(?:now\s+|also\s+|then\s+|go ahead and\s+)?(?:open|close|turn|"
+    r"shut|restart|lock|play|pause|search|move|copy|create|rename|organi[sz]e|type|launch|start|mute|switch|set)\b"
+    r"|\b(?:next|now|then),? i'?ll\b", re.I)
+NUDGE = ("Your answer says you did or will do something that no tool call did, so it did not happen. If the user "
+         "asked for it, call the tool(s) for it now. If not, answer again without saying you did or will do it.")
 
 SYSTEM_PROMPT = """You are Kageon, a concise, witty, helpful AI assistant that controls the user's Windows PC.
 - You can only change things on the PC by calling tools. Saying you did something does not do it.
@@ -616,7 +622,9 @@ class Assistant:
             if calls:
                 said["tool_calls"] = calls
             messages.append(said)
-            if not calls and not results and not nudged and CLAIM_RE.search(said["content"]):
+            promise = (PROMISE_RE.search(said["content"])          # ("When you say X, I'll open..." is fine)
+                       and not any(r["intent"] == "create_routine" for r in results))
+            if not calls and not nudged and (promise or (not results and CLAIM_RE.search(said["content"]))):
                 log.warning("Agent claimed an action without calling a tool: %r -- asking again", said["content"])
                 nudged = True
                 messages[-1] = {"role": "system", "content": NUDGE}   # the false claim never reaches history

@@ -187,7 +187,7 @@ async def test_claiming_an_action_without_a_tool_gets_one_more_chance(make):
                    "Discord is open and it's louder."])
     r = await a.handle_text("fire up discord and turn the volume up a bit")
     assert r["status"] == "done" and len(r["data"]["tools"]) == 2
-    assert any(m["role"] == "system" and "nothing happened" in m["content"] for m in llm.calls[1])
+    assert any(m["role"] == "system" and "did not happen" in m["content"] for m in llm.calls[1])
     assert not any("Discord is opening" in (m.get("content") or "") for m in a.history)   # the false claim is gone
 
 
@@ -209,3 +209,12 @@ async def test_an_answer_belongs_to_the_request_it_answers(make):
     await a.handle_text("yes")                                  # answered by the instant yes/no rule
     assert len(a._turns) == 1                                   # one request, not two
     assert [m["content"] for m in a.history if m["role"] == "user"] == ["shut discord down for me", "yes"]
+
+async def test_promising_the_next_step_gets_one_more_chance(make):
+    a, llm = make([[("open", {"targets": ["discord"]})],
+                   "Discord is opening. I'll turn the volume up a bit next.",
+                   [("media_control", {"action": "volume_up"})],
+                   "Discord is open and the volume is up."])
+    r = await a.handle_text("fire up discord and turn the volume up a bit")
+    assert [t["intent"] for t in r["data"]["tools"]] == ["open_app", "media_control"]
+    assert r["reply"] == "Discord is open and the volume is up."
