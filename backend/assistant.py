@@ -51,6 +51,16 @@ MEDIA_TARGETS = ["play_pause", "next", "previous", "stop", "mute", "volume_up", 
 MEMORY_INTENTS = ("remember", "recall", "forget", "create_routine", "list_routines", "delete_routine")
 MAX_ROUNDS = 5          # model calls per request; stops a model that keeps calling tools forever
 
+# A final answer that claims an action ("I've turned the volume up", "Discord is opening", "I'm shutting down")
+CLAIM_RE = re.compile(
+    r"\b(?:i'?ve|i have|i'?m|i am|i'?ll|i will|is now|are now|now)\b.{0,40}?\b(?:open|clos|turn|shut|restart|lock|"
+    r"play|paus|search|mov|cop|creat|renam|organi|typ|launch|start|mut|sleep|delet|sav|remember|switch)"
+    r"|\b(?:opening|closing|shutting down|restarting|launching|playing|searching|moving|copying|typing|muting)\b"
+    r"|\bi (?:just )?(?:opened|closed|turned|shut|restarted|locked|played|paused|searched|moved|copied|created|"
+    r"renamed|organi[sz]ed|typed|launched|started|muted|deleted|saved|switched)\b", re.I)
+NUDGE = ("You answered without calling any tool, so nothing happened on the PC. If the user asked for an action, "
+         "call the tool(s) for it now. If they did not, answer again without saying you did anything.")
+
 SYSTEM_PROMPT = """You are Kageon, a concise, witty, helpful AI assistant that controls the user's Windows PC.
 - You can only change things on the PC by calling tools. Saying you did something does not do it.
 - Do EVERY part of the request with tool calls before you answer. Never answer "I'll do X" or "now I'll
@@ -592,6 +602,7 @@ class Assistant:
         tools = TOOLS + [ANSWER_TOOL] if pend else TOOLS
         results: list[dict] = []                      # the response of every tool call that ran
         ran: dict[str, dict] = {}                     # the same call twice in one request runs only once
+        nudged = False                                # sent back once for claiming an action it never did
         t0 = time.perf_counter()
         for _ in range(MAX_ROUNDS):
             try:
@@ -603,10 +614,15 @@ class Assistant:
             if calls:
                 said["tool_calls"] = calls
             messages.append(said)
+            if not calls and not results and not nudged and CLAIM_RE.search(said["content"]):
+                log.warning("Agent claimed an action without calling a tool: %r -- asking again", said["content"])
+                nudged = True
+                messages[-1] = {"role": "system", "content": NUDGE}   # the false claim never reaches history
+                continue
             if not calls:                             # plain text = the model is done
                 log.info("Agent (%s%s) answered in %.2fs after %d tool call(s)", self.llm.model,
                          ", thinking" if think else "", time.perf_counter() - t0, len(results))
-                self._last_turn = messages[start:]
+                self._last_turn = self._turn(messages[start:])
                 return self._agent_reply(text, source, lang, results, reply.get("content") or "", think)
             for call in calls:
                 fn = call.get("function") or {}
@@ -626,14 +642,20 @@ class Assistant:
                             # a question for the user, or already the answer: stop here
                             messages.append({"role": "tool", "tool_name": name, "content": self._tool_result(resp)})
                             resp = self._stop_reply(resp, results)
-                            self._last_turn = messages[start:] + [{"role": "assistant", "content": resp["reply"]}]
+                            self._last_turn = self._turn(messages[start:], resp["reply"])
                             return resp
                         content = self._tool_result(resp)
                 messages.append({"role": "tool", "tool_name": name, "content": content})
         log.warning("Agent stopped after %d rounds without a final answer", MAX_ROUNDS)
         resp = self._agent_reply(text, source, lang, results, "", think)
-        self._last_turn = messages[start:] + [{"role": "assistant", "content": resp["reply"]}]
+        self._last_turn = self._turn(messages[start:], resp["reply"])
         return resp
+
+    @staticmethod
+    def _turn(messages: list[dict], final: str | None = None) -> list[dict]:
+        """This request's messages as they go into history (without notes like NUDGE)."""
+        turn = [m for m in messages if m["role"] != "system"]
+        return turn + [{"role": "assistant", "content": final}] if final is not None else turn
 
     async def _run_tool(self, text: str, source: str, lang: str, name: str, args, think: bool) -> dict | None:
         """One tool call -> the same safety-checked code the old intents used. None = not a valid call."""

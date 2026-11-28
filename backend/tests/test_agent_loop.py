@@ -179,3 +179,25 @@ async def test_a_question_goes_into_history_with_its_tool_call(make):
     await a.handle_text("shut discord down for me")
     assert [m["role"] for m in a.history] == ["user", "assistant", "tool", "assistant"]
     assert a.history[-1]["content"] == "Are you sure you want to close Discord?"
+
+
+async def test_claiming_an_action_without_a_tool_gets_one_more_chance(make):
+    a, llm = make(["Discord is opening, and I've turned the volume up.",
+                   [("open", {"targets": ["discord"]}), ("media_control", {"action": "volume_up"})],
+                   "Discord is open and it's louder."])
+    r = await a.handle_text("fire up discord and turn the volume up a bit")
+    assert r["status"] == "done" and len(r["data"]["tools"]) == 2
+    assert any(m["role"] == "system" and "nothing happened" in m["content"] for m in llm.calls[1])
+    assert not any("Discord is opening" in (m.get("content") or "") for m in a.history)   # the false claim is gone
+
+
+async def test_only_one_extra_chance(make):
+    a, llm = make(["I'm shutting down your PC now.", "I'm shutting down your PC now."])
+    r = await a.handle_text("turn the computer off")
+    assert len(llm.calls) == 2 and r["status"] == "chat"
+
+
+async def test_normal_answers_are_not_sent_back(make):
+    a, llm = make(["William Shakespeare wrote Hamlet."])
+    await a.handle_text("who wrote hamlet?")
+    assert len(llm.calls) == 1
