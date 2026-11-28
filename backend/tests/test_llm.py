@@ -41,3 +41,11 @@ async def test_chat_still_returns_only_the_text(ollama):
     assert await client.chat([{"role": "user", "content": "hi"}]) == "Hello!"
     assert "tools" not in sent[-1]
     assert sent[-1]["think"] is False                 # sent because the model supports thinking
+
+
+async def test_context_size_is_the_same_on_load_and_chat(ollama):
+    client, sent = ollama
+    client.num_ctx = 8192
+    await client.warm("qwen3.5:9b")
+    await client.chat_tools([{"role": "user", "content": "open spotify"}], [{"type": "function"}])
+    assert [body["options"]["num_ctx"] for body in sent] == [8192, 8192]   # a different size would reload the model

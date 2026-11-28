@@ -463,8 +463,10 @@ class Assistant:
         self.telemetry = telemetry
         self.confirm_timeout = confirm_timeout
         self.fast_commands = fast_commands
-        self.history: list[dict] = []
+        self._turns: list[list[dict]] = []           # short-term history: one list of messages per request
         self.history_turns = history_turns
+        self._last_turn: list[dict] | None = None     # the messages of the request the agent just handled
+        self._answering = False                       # this request answers a question Kageon asked
         self._last_turn: list[dict] | None = None
         self.pending: dict[str, Pending] = {}
         self._bg_tasks: set[asyncio.Task] = set()
@@ -473,8 +475,8 @@ class Assistant:
         if self.memory:                             # pick up the conversation where it left off
             for ex in self.memory.recent_exchanges(history_turns):
                 if (ex["intent"] or "chat") in ("chat", "unknown"):
-                    self.history += [{"role": "user", "content": ex["user_text"]},
-                                 {"role": "assistant", "content": ex["reply"]}]
+                    self._turns.append([{"role": "user", "content": ex["user_text"]},
+                                        {"role": "assistant", "content": ex["reply"]}])
 
     # ---------------- public API
     def add_listener(self, fn: Listener) -> None:
@@ -795,7 +797,7 @@ class Assistant:
 
                 def wipe() -> ActionResult:
                     f, c = mem.clear_facts(), mem.clear_conversations()
-                    self.history.clear()
+                    self._turns.clear()
                     return ActionResult(True, msg("forgot_all", lang), {"facts_deleted": f, "conversations_deleted": c})
                 return self._ask_confirm(R, "forget", "everything", lang, wipe, msg("confirm_forget_all", lang, n=n),
                                          done_reply=msg("forgot_all", lang))
@@ -926,12 +928,20 @@ class Assistant:
         """Every exchange goes into the short-term history -- also screen answers, typing, file actions --
         so follow-ups like "what does that mean?" or "what did you type?" have something to refer to."""
         turn, self._last_turn = self._last_turn, None
+        answer, self._answering = self._answering, False
         if not resp.get("reply") or resp.get("status") == "error":
             return
-        self.history += turn or self._rules_turn(text, resp)
-        starts = [i for i, m in enumerate(self.history) if m["role"] == "user"]
-        if len(starts) > self.history_turns:          # keep whole requests, never half a tool exchange
-            self.history = self.history[starts[-self.history_turns]:]
+        turn = turn or self._rules_turn(text, resp)
+        if answer and self._turns:
+            self._turns[-1] += turn          # "yes" / "the second one" belongs to the request it answers
+        else:
+            self._turns.append(turn)
+        del self._turns[:-self.history_turns]          # keep whole requests, never half a tool exchange
+
+    @property
+    def history(self) -> list[dict]:
+        """The short-term history as one list of messages, oldest first."""
+        return [m for turn in self._turns for m in turn]
 
     def _rules_turn(self, text: str, resp: dict) -> list[dict]:
         """A request the instant rules handled, written as if the model had done it with a tool.
@@ -1057,6 +1067,11 @@ class Assistant:
         if not key:
             return None
         return files.resolve_folder(key) or files.best_match(key)
+    def _exact_file(self, name: str):
+        """A folder or file whose name is exactly `name` ("Kageon Test"), or None."""
+        fp = self._file_target(name)
+        key = re.sub(r"^(?:my|the)\s+", "", (name or "").strip(), flags=re.I).lower()
+        return fp if fp is not None and key in (fp.name.lower(), fp.stem.lower()) else None
 
     def _file_action(self, R, lang: str, intent: str, p: dict) -> dict:
         """create / move / copy / rename / organize / find / undo / type -- all safety checks live in FileManager."""
@@ -1293,6 +1308,8 @@ class Assistant:
                 apps.append(m.best)
             elif site:
                 sites.append(site)
+            elif m.status == "ambiguous" and (fp := self._exact_file(t)) is not None:
+                paths.append(fp)                 # a folder/file with exactly that name beats a fuzzy app match
             elif m.status == "ambiguous" and ambiguous is None:
                 ambiguous = (t, [e for e, _ in m.candidates[:3]])
             elif (fp := self._file_target(t)) is not None:
@@ -1368,6 +1385,7 @@ class Assistant:
 
     def _resolve_pending(self, pending_id: str, approve: bool, source: str, choice: int | None, user_text: str) -> dict:
         self._expire_pending()
+        self._answering = True
         p = self.pending.pop(pending_id, None)
         if not p:
             lang = detect_lang(user_text)

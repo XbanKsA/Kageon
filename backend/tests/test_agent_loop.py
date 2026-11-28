@@ -201,3 +201,11 @@ async def test_normal_answers_are_not_sent_back(make):
     a, llm = make(["William Shakespeare wrote Hamlet."])
     await a.handle_text("who wrote hamlet?")
     assert len(llm.calls) == 1
+
+
+async def test_an_answer_belongs_to_the_request_it_answers(make):
+    a, llm = make([[("close_app", {"name": "discord"})]])
+    await a.handle_text("shut discord down for me")
+    await a.handle_text("yes")                                  # answered by the instant yes/no rule
+    assert len(a._turns) == 1                                   # one request, not two
+    assert [m["content"] for m in a.history if m["role"] == "user"] == ["shut discord down for me", "yes"]

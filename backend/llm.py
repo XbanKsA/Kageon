@@ -24,12 +24,13 @@ def _full_name(model: str) -> str:
 
 class OllamaClient:
     def __init__(self, base_url: str, model: str, timeout: float = 60.0, keep_alive: str = "-1",
-                 think_default: bool = False, think_timeout: float = 180.0):
+                  think_default: bool = False, think_timeout: float = 180.0, num_ctx: int | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
         self.think_default = think_default
         self.think_timeout = think_timeout
+        self.num_ctx = num_ctx            # context size; the SAME value on load and chat, or Ollama reloads the model
         ka = str(keep_alive).strip()
         self.keep_alive = int(ka) if ka.lstrip("-").isdigit() else ka
         self.lock = asyncio.Lock()
@@ -98,7 +99,8 @@ class OllamaClient:
         """Load a model into VRAM with an empty request, so the first real reply is fast."""
         try:
             async with httpx.AsyncClient(timeout=max(self.timeout, 120)) as c:
-                r = await c.post(f"{self.base_url}/api/generate", json={"model": model, "keep_alive": self.keep_alive})
+                r = await c.post(f"{self.base_url}/api/generate", json={"model": model, "keep_alive": self.keep_alive,
+                                                                        "options": self._options()})
         except httpx.ConnectError as exc:
             raise LLMError("Ollama is not running (start the Ollama app).") from exc
         except httpx.TimeoutException as exc:
@@ -108,14 +110,14 @@ class OllamaClient:
         if r.status_code >= 400:
             raise LLMError(f"Ollama error {r.status_code}: {r.text[:200]}")
 
-    # ------------------------------------------------------------------ chat
+    # ------------------------------------------------------------------ chat    # ------------------------------------------------------------------ chat
     async def chat(self, messages: list[dict], schema: dict | None = None, temperature: float = 0.2,
                    think: bool | None = None) -> str:
         """Send a chat request to the current model. Messages may include "images": [base64] for vision."""
         async with self.lock:
             message = await self._chat(messages, schema, temperature, think)
         return message.get("content", "")
-    
+
     async def chat_tools(self, messages: list[dict], tools: list[dict], temperature: float = 0.2,
                          think: bool | None = None) -> dict:
         """Like chat(), but the model may ask to use tools. Returns the whole message:
@@ -131,12 +133,12 @@ class OllamaClient:
             "messages": messages,
             "stream": False,
             "keep_alive": self.keep_alive,
-            "options": {"temperature": temperature},
+            "options": self._options(temperature=temperature),
         }
         if schema is not None:
             payload["format"] = schema   # Ollama structured outputs (JSON schema)
         if tools:
-            payload["tools"] = tools 
+            payload["tools"] = tools     # Ollama native tool calling
         # only send "think" to models that support it (older models reject the field)
         if "thinking" in await self.capabilities(model):
             payload["think"] = bool(think)
@@ -152,4 +154,13 @@ class OllamaClient:
             raise LLMError(f"Model '{model}' is not installed. Run: ollama pull {model}")
         if r.status_code >= 400:
             raise LLMError(f"Ollama error {r.status_code}: {r.text[:200]}")
-        return r.json().get("message") or {}
+        data = r.json()
+        used = data.get("prompt_eval_count")
+        if used and self.num_ctx and used > 0.85 * self.num_ctx:
+            log.warning("Prompt used %d of %d context tokens -- the oldest messages may be cut", used, self.num_ctx)
+        elif used:
+            log.info("Prompt: %d tokens (context %s)", used, self.num_ctx or "Ollama default")
+        return data.get("message") or {}
+
+    def _options(self, **extra) -> dict:
+        return {**({"num_ctx": self.num_ctx} if self.num_ctx else {}), **extra}

@@ -156,8 +156,8 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
                            files=FileManager(settings.allowed_folders, settings.data_dir / "file_actions.json",
                                              dry_run=settings.dry_run))
         st.memory = MemoryStore(settings.data_dir / "memory.db") if settings.memory_enabled else None
-        st.llm = llm or OllamaClient(settings.ollama_url, settings.model_normal, settings.ollama_timeout,
-                                     settings.ollama_keep_alive, settings.think_default, settings.think_timeout)
+        st.llm = llm or OllamaClient(settings.ollama_keep_alive, settings.think_default, settings.think_timeout,
+                                     num_ctx=settings.ollama_num_ctx)
         st.hub = Hub()
         st.media = MediaWatcher()
         st.notify = NotificationWatcher()

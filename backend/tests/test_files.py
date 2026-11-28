@@ -223,3 +223,12 @@ async def test_follow_ups_remember_every_answer(kageon):
     await a.handle_text("what did you type")
     history = " ".join(m["content"] for m in llm.calls[-1] if m["role"] != "system")
     assert "Dear team, see you at 5" in history                 # the typed text is in the conversation now
+
+async def test_a_folder_with_that_exact_name_beats_a_fuzzy_app_match(kageon):
+    a, _, roots = kageon
+    r = await a.handle_text("open discord test")
+    assert r["status"] == "needs_choice"                      # no such folder: "did you mean Discord?"
+    a.pending.clear()
+    (roots["desktop"] / "Discord Test").mkdir()
+    r = await a.handle_text("open discord test")
+    assert r["status"] == "done" and r["reply"] == "Opening Discord Test."

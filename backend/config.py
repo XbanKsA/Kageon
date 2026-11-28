@@ -112,6 +112,8 @@ class Settings:
     ollama_timeout: float = field(default_factory=lambda: _get_float("OLLAMA_TIMEOUT", 60.0))
     # how long Ollama keeps the model in VRAM: -1 = forever (fastest replies), or e.g. 30m
     ollama_keep_alive: str = field(default_factory=lambda: _get("OLLAMA_KEEP_ALIVE", "-1"))
+        # how many tokens the model can see at once (tools + prompt + history); Ollama's default is often 4096
+    ollama_num_ctx: int = field(default_factory=lambda: _get_int("OLLAMA_NUM_CTX", 8192))
     # free the model's VRAM when Kageon exits
     unload_on_exit: bool = field(default_factory=lambda: _get_bool("UNLOAD_ON_EXIT", True))
     # "thinking" makes replies smarter but much slower: off unless you say "think about it"
