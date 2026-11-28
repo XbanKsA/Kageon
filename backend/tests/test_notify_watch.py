@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from datetime import datetime
 
 from notify_watch import NotificationWatcher, allowed_for
@@ -70,7 +71,9 @@ def test_new_notifications_come_once():
     assert w.apps == ["Steam"]
 
 
-def test_unavailable_without_windows():
+def test_unavailable_without_windows(monkeypatch):
+    for name in ("winrt.windows.ui.notifications", "winrt.windows.ui.notifications.management"):
+        monkeypatch.setitem(sys.modules, name, None)                         # pretend the packages are missing
     w = NotificationWatcher()
     assert asyncio.run(w.poll()) == []
     assert w.status == "unavailable"

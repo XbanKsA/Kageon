@@ -1,4 +1,5 @@
 import asyncio
+import sys
 
 from media_watch import MediaWatcher, app_name
 
@@ -14,7 +15,8 @@ def test_app_names():
     assert app_name("") == ""
 
 
-def test_unavailable_without_windows_packages():
+def test_unavailable_without_windows_packages(monkeypatch):
+    monkeypatch.setitem(sys.modules, "winrt.windows.media.control", None)   # pretend the package is missing
     w = MediaWatcher()
     assert asyncio.run(w.read()) == {"available": False}
     assert asyncio.run(w.read()) == {"available": False}   # doesn't retry the import every second
