@@ -2,16 +2,17 @@
 PIN pairing + device tokens.
 
 Flow:
-  1. On startup a random 4-digit PIN is generated and printed in the terminal.
-  2. The tablet sends the PIN once -> receives a long random device token.
+  1. Pairing is CLOSED by default. Clicking "Pair a new device" in the tray opens it for
+     PAIRING_WINDOW_SECONDS (2 minutes) with a new random 4-digit PIN.
+  2. The tablet sends the PIN once -> receives a long random device token. The PIN then stops working.
   3. The tablet stores the token and uses it for every later connection,
-     so it stays paired even after the server restarts (new PIN each start).
+     so it stays paired even after the server restarts.
 
 Security:
-  - PIN comparison is constant-time.
-  - After MAX_PIN_ATTEMPTS wrong PINs, that IP is locked out for LOCKOUT_SECONDS
-    (a 4-digit PIN would otherwise be brute-forceable).
-  - Only SHA-256 hashes of tokens are written to disk.
+  - Outside the 2-minute window there is no PIN to guess at all.
+  - Wrong PINs are counted for everyone together (not per IP): after MAX_PIN_ATTEMPTS
+    pairing closes, so at most 5 guesses out of 10,000 per opened window.
+  - PIN comparison is constant-time. Only SHA-256 hashes of tokens are written to disk.
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ import logging
 import secrets
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 log = logging.getLogger("auth")
@@ -34,25 +34,19 @@ class AuthError(Exception):
         self.retry_after = retry_after
 
 
-@dataclass
-class _Attempts:
-    count: int = 0
-    locked_until: float = 0.0
-
-
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class AuthManager:
-    def __init__(self, data_dir: Path, max_attempts: int = 5, lockout_seconds: int = 60,
-                 pin: str | None = None):
-        self.pin = pin or f"{secrets.randbelow(10_000):04d}"
+    def __init__(self, data_dir: Path, max_attempts: int = 5, window_seconds: int = 120):
         self.max_attempts = max_attempts
-        self.lockout_seconds = lockout_seconds
+        self.window_seconds = window_seconds
+        self.pin: str | None = None              # None = pairing closed
+        self.open_until = 0.0
+        self._wrong = 0                          # wrong PINs in this window, from anyone
         self._file = Path(data_dir) / "paired_devices.json"
         self._lock = threading.Lock()
-        self._attempts: dict[str, _Attempts] = {}
         self._devices: dict[str, dict] = self._load()
 
     # ---------- persistence ----------
@@ -70,29 +64,51 @@ class AuthManager:
         tmp.write_text(json.dumps(self._devices, indent=2), encoding="utf-8")
         tmp.replace(self._file)
 
+    # ---------- pairing window ----------
+    def open_pairing(self, pin: str | None = None) -> str:
+        """Open pairing for window_seconds with a new PIN (or the given one, for tests). Returns the PIN."""
+        with self._lock:
+            self.pin = pin or f"{secrets.randbelow(10_000):04d}"
+            self.open_until = time.time() + self.window_seconds
+            self._wrong = 0
+            log.info("Pairing open for %ds", self.window_seconds)
+            return self.pin
+
+    def close_pairing(self) -> None:
+        with self._lock:
+            self._close()
+
+    def _close(self) -> None:
+        self.pin, self.open_until, self._wrong = None, 0.0, 0
+
+    @property
+    def pairing_open(self) -> bool:
+        return self.pin is not None and time.time() < self.open_until
+
+    def seconds_left(self) -> int:
+        return max(0, int(self.open_until - time.time())) if self.pairing_open else 0
+
     # ---------- PIN pairing ----------
     def pair_with_pin(self, pin: str, client_ip: str, device_name: str = "tablet") -> str:
         """Validate the PIN and return a new device token. Raises AuthError."""
         now = time.time()
         with self._lock:
-            att = self._attempts.setdefault(client_ip, _Attempts())
-            if att.locked_until > now:
-                raise AuthError("locked_out", retry_after=int(att.locked_until - now) + 1)
+            if self.pin is None or now >= self.open_until:
+                self._close()
+                log.info("PIN attempt from %s while pairing is closed", client_ip)
+                raise AuthError("pairing_closed")
 
-            pin = str(pin or "").strip()
-            if not secrets.compare_digest(pin, self.pin):
-                att.count += 1
-                remaining = self.max_attempts - att.count
-                if remaining <= 0:
-                    att.locked_until = now + self.lockout_seconds
-                    att.count = 0
-                    log.warning("Too many wrong PINs from %s -> locked for %ss", client_ip, self.lockout_seconds)
-                    raise AuthError("locked_out", retry_after=self.lockout_seconds)
-                log.info("Wrong PIN from %s (%d attempts left)", client_ip, remaining)
+            if not secrets.compare_digest(str(pin or "").strip(), self.pin):
+                self._wrong += 1
+                if self._wrong >= self.max_attempts:
+                    self._close()
+                    log.warning("Too many wrong PINs (last from %s) -> pairing closed", client_ip)
+                    raise AuthError("too_many_attempts")
+                log.info("Wrong PIN from %s (%d attempts left)", client_ip, self.max_attempts - self._wrong)
                 raise AuthError("invalid_pin")
 
-            # success
-            self._attempts.pop(client_ip, None)
+            # success: the PIN worked once, now it's used up
+            self._close()
             token = secrets.token_urlsafe(32)
             self._devices[_hash(token)] = {
                 "device_name": (device_name or "tablet")[:64],
@@ -103,7 +119,6 @@ class AuthManager:
             self._save()
             log.info("Device '%s' paired from %s", device_name, client_ip)
             return token
-
     # ---------- token auth ----------
     def verify_token(self, token: str | None, client_ip: str | None = None) -> bool:
         if not token:

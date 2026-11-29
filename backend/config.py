@@ -95,7 +95,8 @@ class Settings:
 
     # --- Auth ---
     max_pin_attempts: int = field(default_factory=lambda: _get_int("MAX_PIN_ATTEMPTS", 5))
-    lockout_seconds: int = field(default_factory=lambda: _get_int("LOCKOUT_SECONDS", 60))
+    # how long pairing stays open after "Pair a new device" in the tray
+    pairing_window_seconds: int = field(default_factory=lambda: _get_int("PAIRING_WINDOW_SECONDS", 120))
 
     # --- Telemetry ---
     telemetry_interval: float = field(default_factory=lambda: _get_float("TELEMETRY_INTERVAL", 1.5))

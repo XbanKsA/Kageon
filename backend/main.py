@@ -33,6 +33,7 @@ import json
 import logging
 import sys
 from contextlib import asynccontextmanager
+from turtle import st
 from typing import Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -72,13 +73,15 @@ def setup_logging(level: str) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def print_banner(s: Settings, pin: str, ollama: dict, gpu: str | None, hotkey: GlobalHotkey | None = None,
+def print_banner(s: Settings, auth: AuthManager, ollama: dict, gpu: str | None, hotkey: GlobalHotkey | None = None,
                  modes: ModeManager | None = None) -> None:
     ips = get_lan_ips()
     line = "=" * 60
-    spaced_pin = "  ".join(pin)
     print(f"\n{line}\n   KAGEON  //  CORE v{VERSION}\n{line}")
-    print(f"   PIN ACCESS CODE :   {spaced_pin}")
+    if auth.pairing_open:
+        print(f"   PIN ACCESS CODE :   {'  '.join(auth.pin)}   (works for {auth.seconds_left() // 60} min)")
+    else:
+        print("   Pairing         :   closed -- tray icon > 'Pair a new device' to add one")
     print(f"{line}")
     for ip in ips:
         print(f"   WebSocket       :   ws://{ip}:{s.port}/ws")
@@ -138,10 +141,12 @@ class State:
 def create_app(settings: Settings | None = None, llm: OllamaClient | None = None,
                background: bool = True, pin: str | None = None,
                on_quit: Callable[[], None] | None = None,
-               on_ready: Callable[[dict], None] | None = None) -> FastAPI:
+               on_ready: Callable[[dict], None] | None = None, pair_on_start: bool = True) -> FastAPI:
     """background=False disables UDP discovery, voice, hotkey and the Ollama warm-up (used by tests).
+    pin: open pairing at start with this PIN (tests). pair_on_start: open pairing at start with a random
+    PIN (when there's no tray icon to open it with).
     on_quit is called (from any thread) when the quit hotkey is pressed.
-    on_ready gets {"pin", "wake_phrase"} once the server is up (used by the tray icon)."""
+    on_ready gets {"pin", "wake_phrase", "open_pairing"} once the server is up (used by the tray icon)."""
     settings = settings or get_settings()
     st = State()
     st.settings = settings
@@ -150,7 +155,9 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         loop = asyncio.get_running_loop()
-        st.auth = AuthManager(settings.data_dir, settings.max_pin_attempts, settings.lockout_seconds, pin=pin)
+        st.auth = AuthManager(settings.data_dir, settings.max_pin_attempts, settings.pairing_window_seconds)
+        if pin or pair_on_start:
+            st.auth.open_pairing(pin)
         st.telemetry = TelemetryCollector()
         st.executor = Executor(dry_run=settings.dry_run, app_index=AppIndex(), play_site=settings.play_site,
                            files=FileManager(settings.allowed_folders, settings.data_dir / "file_actions.json",
@@ -209,11 +216,12 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
                     on_quit()
                 st.hotkey = GlobalHotkey(settings.quit_hotkey, quit_now)
                 st.hotkey.start()
-        print_banner(settings, st.auth.pin, ollama, st.telemetry.gpu_name, st.hotkey, st.modes)
+        print_banner(settings, st.auth, ollama, st.telemetry.gpu_name, st.hotkey, st.modes)
         log.info("Server ready on port %d", settings.port)
         if on_ready:
-            on_ready({"pin": st.auth.pin,
-                      "wake_phrase": st.voice.wake_phrase if settings.voice_enabled else None})
+            on_ready({"pin": st.auth.pin if st.auth.pairing_open else None,
+                      "wake_phrase": st.voice.wake_phrase if settings.voice_enabled else None,
+                      "open_pairing": st.auth.open_pairing})
         try:
             yield
         finally:
@@ -314,8 +322,7 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
     @app.get("/api/health")
     async def health():
         return {"status": "ok", "service": SERVICE_ID, "version": VERSION,
-                "server_name": settings.server_name, "pin_required": True}
-
+                "server_name": settings.server_name, "pin_required": True, "pairing_open": st.auth.pairing_open}
     @app.get("/api/discover")
     async def discover(request: Request):
         return build_announcement(request.url.hostname or "", settings.port, settings.server_name)
@@ -327,7 +334,7 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
             token = st.auth.pair_with_pin(str(body.get("pin", "")), request.client.host,
                                           str(body.get("device_name", "tablet")))
         except AuthError as e:
-            code = 429 if e.reason == "locked_out" else 401
+            code = {"pairing_closed": 403, "too_many_attempts": 429}.get(e.reason, 401)
             raise HTTPException(code, detail={"reason": e.reason, "retry_after": e.retry_after})
         return {"token": token, "server_name": settings.server_name}
 

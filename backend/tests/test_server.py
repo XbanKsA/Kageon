@@ -66,11 +66,13 @@ def test_http_pair_and_use_token(client):
     assert client.post("/api/launch", json={"target": "steam"}, headers=h).json()["ok"]
 
 
-def test_http_lockout(client):
+def test_http_too_many_wrong_pins_close_pairing(client):
+    assert client.get("/api/health").json()["pairing_open"] is True
     for _ in range(2):
         assert client.post("/api/pair", json={"pin": "1111"}).status_code == 401
     assert client.post("/api/pair", json={"pin": "1111"}).status_code == 429
-    assert client.post("/api/pair", json={"pin": "4321"}).status_code == 429
+    assert client.post("/api/pair", json={"pin": "4321"}).status_code == 403     # closed: even the right PIN
+    assert client.get("/api/health").json()["pairing_open"] is False
 
 
 def test_ws_full_flow(client):
@@ -136,14 +138,14 @@ def test_ws_rejects_wrong_pin_and_unauthenticated_commands(client):
         assert ws.receive_json()["reason"] == "invalid_token"
 
 
-def test_ws_lockout(client):
+def test_ws_too_many_wrong_pins_close_pairing(client):
     with client.websocket_connect("/ws") as ws:
         ws.receive_json()
         reasons = []
-        for _ in range(4):
-            ws.send_json({"type": "auth", "pin": "0000"})
+        for pin in ("0000", "0000", "0000", "4321"):
+            ws.send_json({"type": "auth", "pin": pin})
             reasons.append(ws.receive_json()["reason"])
-        assert reasons == ["invalid_pin", "invalid_pin", "locked_out", "locked_out"]
+        assert reasons == ["invalid_pin", "invalid_pin", "too_many_attempts", "pairing_closed"]
 
 
 
@@ -229,3 +231,15 @@ def test_notify_settings_are_per_tablet_and_off_by_default(client):
             assert clients[0].notify == {"enabled": True, "apps": ["Discord", "5"]}
     finally:
         ws.__exit__(None, None, None)
+        
+def test_pairing_closed_until_the_tray_opens_it(tmp_path):
+    s = Settings()
+    s.data_dir = tmp_path
+    s.dry_run = True
+    seen = []
+    app = create_app(s, llm=FakeLLM(), background=False, pair_on_start=False, on_ready=seen.append)
+    with TestClient(app) as c:
+        assert c.get("/api/health").json()["pairing_open"] is False
+        assert c.post("/api/pair", json={"pin": "1234"}).status_code == 403
+        pin = seen[0]["open_pairing"]()                       # what the tray's "Pair a new device" does
+        assert c.post("/api/pair", json={"pin": pin}).status_code == 200
