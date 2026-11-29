@@ -221,7 +221,8 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
         if on_ready:
             on_ready({"pin": st.auth.pin if st.auth.pairing_open else None,
                       "wake_phrase": st.voice.wake_phrase if settings.voice_enabled else None,
-                      "open_pairing": st.auth.open_pairing})
+                      "open_pairing": st.auth.open_pairing,
+                      "pairing_seconds": settings.pairing_window_seconds})
         try:
             yield
         finally:
@@ -645,7 +646,10 @@ if __name__ == "__main__":
         if _quit.wait(_settings.autostart_delay):      # "Quit Kageon" pressed while waiting
             _finish(0)
 
-    _config = uvicorn.Config(create_app(_settings, on_quit=_request_quit, on_ready=_tray.ready if _tray else None),
+    # with a working tray icon, pairing stays closed until "Pair a new device"; without one, it opens at start
+    _has_tray = bool(_tray and _tray.icon)
+    _config = uvicorn.Config(create_app(_settings, on_quit=_request_quit, on_ready=_tray.ready if _tray else None,
+                                        pair_on_start=not _has_tray),
                              host=_settings.host, port=_settings.port,
                              log_level=_settings.log_level, ws_ping_interval=20, ws_ping_timeout=20)
     _server = uvicorn.Server(_config)

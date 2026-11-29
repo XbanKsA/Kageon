@@ -81,6 +81,8 @@ class Tray:
         self.log_path = log_path
         self.status = "starting..."
         self.pin: str | None = None
+        self.open_pairing: Callable[[], str] | None = None     # given by the server once it is up
+        self.pairing_minutes = 2
         self.icon = None
         self.error: str | None = None
 
@@ -100,7 +102,7 @@ class Tray:
         menu = pystray.Menu(
             item(lambda _: f"Kageon - {self.status}", None, enabled=False),
             pystray.Menu.SEPARATOR,
-            item("Show PIN", self._show_pin, default=True, enabled=lambda _: self.pin is not None),
+            item("Pair a new device", self._pair, default=True, enabled=lambda _: self.open_pairing is not None),
             item("Open log", self._open_log, enabled=lambda _: self.log_path is not None),
             pystray.Menu.SEPARATOR,
             item("Quit Kageon", self._quit),
@@ -127,6 +129,8 @@ class Tray:
     def ready(self, info: dict) -> None:
         """Called by the server once it is up (from the server thread)."""
         self.pin = info.get("pin")
+        self.open_pairing = info.get("open_pairing")
+        self.pairing_minutes = max(1, round(info.get("pairing_seconds", 120) / 60))
         self.set_status("running")
         lines = ["Running in the background (icon near the clock)."]
         if self.pin:
@@ -153,9 +157,13 @@ class Tray:
             log.debug("notification failed: %s", exc)
 
     # ------------------------------------------------------------------ menu actions
-    def _show_pin(self, *_):
-        if self.pin:
-            self.notify("Kageon PIN", f"Tablet pairing PIN: {self.pin}")
+    def _pair(self, *_):
+        """Open pairing for a couple of minutes and show the new PIN."""
+        if self.open_pairing is None:
+            return
+        self.pin = self.open_pairing()
+        self.notify("Pair a new device",
+                    f"PIN: {self.pin}\nEnter it on the device within {self.pairing_minutes} minutes. It works once.")
 
     def _open_log(self, *_):
         if self.log_path and self.log_path.exists():

@@ -55,8 +55,11 @@ def test_tray_without_windows_is_harmless(tmp_path):
     t = Tray(on_quit=lambda: quits.append(1), log_path=tmp_path / "kageon.log")
     if sys.platform != "win32":
         assert t.start() is False and t.error
-    t.ready({"pin": "123456", "wake_phrase": "Hey Kageon"})  # no icon -> no crash
-    assert t.pin == "123456" and t.status == "running"
+    t.ready({"pin": None, "wake_phrase": "Hey Kageon", "open_pairing": lambda: "1234",
+             "pairing_seconds": 120})                       # no icon -> no crash
+    assert t.status == "running" and t.pairing_minutes == 2
+    t._pair()                                               # "Pair a new device"
+    assert t.pin == "1234"
     t._quit()
     import time
     for _ in range(50):
@@ -75,4 +78,4 @@ def test_server_reports_ready_with_pin(tmp_path):
     app = create_app(s, llm=FakeLLM(), background=False, pin="4321", on_ready=seen.append)
     with TestClient(app):
         pass
-    assert seen and seen[0]["pin"] == "4321"
+    assert seen and seen[0]["pin"] == "4321" and callable(seen[0]["open_pairing"])

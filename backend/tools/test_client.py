@@ -139,15 +139,17 @@ async def connect_and_auth(host: str, port: int, pin: str | None, server_name: s
         print(f"{YELLOW}Saved token rejected ({msg.get('reason')}) -- pairing with PIN{RESET}")
 
     while True:
-        code = pin or input(f"{CYAN}Enter the 4-digit PIN shown in the server terminal: {RESET}").strip()
+        code = pin or input(f"{CYAN}Enter the PIN (on the PC: tray icon > Pair a new device): {RESET}").strip()
         await ws.send(json.dumps({"type": "auth", "pin": code, "device_name": f"test-client@{socket.gethostname()}"}))
         msg = json.loads(await ws.recv())
         if msg["type"] == "auth_ok":
             save_token(key, msg["token"])
             return ws, msg, "pin"
         reason = msg.get("reason")
-        if reason == "locked_out":
-            print(f"{RED}Too many wrong PINs. Locked for {msg.get('retry_after')}s.{RESET}")
+        if reason == "pairing_closed":
+            print(f"{RED}Pairing is closed. On the PC: tray icon > Pair a new device, then enter the new PIN.{RESET}")
+        elif reason == "too_many_attempts":
+            print(f"{RED}Too many wrong PINs -- pairing closed. Open it again on the PC for a new PIN.{RESET}")
         else:
             print(f"{RED}Wrong PIN ({reason}).{RESET}")
         if pin:
