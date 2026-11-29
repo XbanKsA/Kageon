@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/XbanKsA/kageon/actions/workflows/tests.yml"><img src="https://github.com/XbanKsA/kageon/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011-0078D6" alt="Windows 11">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python 3.11+">
