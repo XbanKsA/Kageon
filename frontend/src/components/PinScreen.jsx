@@ -5,7 +5,7 @@ import StartScreen from './StartScreen'
 const DIGITS = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
 const key = 'press flex h-16 items-center justify-center rounded-2xl bg-well font-display text-3xl'
 
-function PinScreen({ onSubmit, error }) {
+function PinScreen({ onSubmit, error, errorCount }) {
   const [pin, setPin] = useState('')
 
   function add(d) {
@@ -36,12 +36,11 @@ function PinScreen({ onSubmit, error }) {
     <StartScreen>
       <div>
         <h1 className="font-display text-5xl font-medium leading-tight">Enter the PIN</h1>
-        <p className="mt-3 text-mid">Four digits, shown in the Kageon window on your PC.</p>
-      </div>
+        <p className="mt-3 text-mid">On your PC, right-click the Kageon icon near the clock and choose 'Pair a new device'. Enter the 4 digits within 2 minutes.</p>      </div>
 
       {/* key={error} replays the shake each time a new error arrives */}
-      <div key={error} className={`flex justify-center gap-3 ${error ? 'animate-[link-shake_0.4s_ease]' : ''}`}>
-        {[0, 1, 2, 3].map((i) => (
+      {/* key={errorCount} replays the shake for every refused PIN, even the same message twice */}
+      <div key={errorCount} className={`flex justify-center gap-3 ${error ? 'animate-[link-shake_0.4s_ease]' : ''}`}>        {[0, 1, 2, 3].map((i) => (
           <span
             key={i}
             className={`flex h-19 w-16 items-center justify-center rounded-2xl border transition-colors duration-300 ${i < pin.length ? 'border-accent-line bg-accent-soft' : 'border-line bg-well'}`}
@@ -50,7 +49,7 @@ function PinScreen({ onSubmit, error }) {
           </span>
         ))}
       </div>
-      <p role="alert" className="-my-2 min-h-5 text-center text-sm text-red-400">{error}</p>
+      <p role="alert" className="-my-2 min-h-10 text-center text-sm text-red-400">{error}</p>
 
       <div className="grid grid-cols-3 gap-2.5">
         {DIGITS.map((d) => (

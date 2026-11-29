@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 const HOT_C = 80 // GPU temperature that counts as running hot
 
+// what the PIN screen says for each reason the PC refuses a PIN
+const PIN_ERRORS = {
+  invalid_pin: 'Wrong PIN, try again.',
+  pairing_closed: "Pairing isn't open. On your PC, right-click the Kageon icon near the clock and choose 'Pair a new device', then enter the new PIN.",
+  too_many_attempts: 'Too many wrong PINs, so pairing closed. Open it again on your PC for a new PIN.',
+}
+
 function howLong(ms) {
   const s = Math.round(ms / 1000)
   return s < 60 ? `${s} s` : `${Math.round(s / 60)} min`
@@ -14,6 +21,8 @@ export function useKageon(host, notify) {
   const [coreVersion, setCoreVersion] = useState('')
   const pongWaiter = useRef(null)
   const [error, setError] = useState('')
+  const [errorCount, setErrorCount] = useState(0) // goes up with every refused PIN, so the dots shake every time
+  const waitingPin = useRef(null) // a PIN typed while the connection was being renewed
   const [reply, setReply] = useState(null)
   const [apps, setApps] = useState([])
   const [mode, setModeInfo] = useState(null)
@@ -45,7 +54,13 @@ export function useKageon(host, notify) {
           setCoreVersion(msg.version)
           const token = localStorage.getItem('kageon_token')
           if (token) ws.send(JSON.stringify({ type: 'auth', token }))
-          else setStatus('need_pin')
+          else {
+            setStatus('need_pin')
+            if (waitingPin.current) {
+              ws.send(JSON.stringify({ type: 'auth', pin: waitingPin.current, device_name: 'Tablet app' }))
+              waitingPin.current = null
+            }
+          }
         } else if (msg.type === 'auth_ok') {
           if (msg.token) localStorage.setItem('kageon_token', msg.token)
           setError('')
@@ -57,9 +72,11 @@ export function useKageon(host, notify) {
           }
         } else if (msg.type === 'auth_error') {
           if (msg.reason === 'invalid_token') localStorage.removeItem('kageon_token')
-          if (msg.reason === 'invalid_pin') setError('Wrong PIN, try again.')
-          if (msg.reason === 'locked_out') setError(`Too many wrong PINs. Wait ${msg.retry_after} seconds.`)
-          setStatus('need_pin') 
+          if (PIN_ERRORS[msg.reason]) {
+            setError(PIN_ERRORS[msg.reason])
+            setErrorCount((n) => n + 1)
+          }
+          setStatus('need_pin')
         } else if (msg.type === 'assistant_reply') {
           setReply({ text: msg.reply, status: msg.status, pendingId: msg.pending_id })
           if (msg.pending_id) notify('ask', 'Kageon is asking', msg.reply)
@@ -99,8 +116,14 @@ export function useKageon(host, notify) {
         }
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (closedByUs) return
+        // 4401: the PC closed a connection that didn't log in within 30 seconds (we're on the PIN screen).
+        // The PC is fine, so connect again quietly: same screen, typed digits and message stay.
+        if (event.code === 4401 && !connectedRef.current) {
+          retryTimer = setTimeout(connect, 300)
+          return
+        }
         if (connectedRef.current) {
           connectedRef.current = false
           offlineSince.current = Date.now() // we were connected, now we're not
@@ -124,7 +147,11 @@ export function useKageon(host, notify) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data))
   }
 
-  function sendPin(pin) { send({ type: 'auth', pin, device_name: 'Tablet app' }) }
+  function sendPin(pin) {
+    const ws = socketRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) send({ type: 'auth', pin, device_name: 'Tablet app' })
+    else waitingPin.current = pin // connection is being renewed: send it as soon as the PC says hello
+  }
   function launch(target) { send({ type: 'launch', target }) }
   function ask(text) {
     addMessage({ from: 'me', text })
@@ -190,5 +217,5 @@ export function useKageon(host, notify) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'list_apps', query }))
 }, [])
 
-      return { status, telemetry, error, sendPin, launch, ask, confirm, reply, clearReply, apps, searchApps, mode, changeMode, messages, sendVoice, media, mediaKey, history, coreVersion, testConnection, pcNotify, sendNotifySettings }
+      return { status, telemetry, error, errorCount, sendPin, launch, ask, confirm, reply, clearReply, apps, searchApps, mode, changeMode, messages, sendVoice, media, mediaKey, history, coreVersion, testConnection, pcNotify, sendNotifySettings }
 }

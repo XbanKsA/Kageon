@@ -49,7 +49,7 @@ function App() {
     setHost(null)
   }
     const notes = useNotifications()
-    const { status, telemetry, error, sendPin, launch, ask, confirm, reply, clearReply, apps, searchApps, mode, changeMode, messages, sendVoice, media, mediaKey, history, coreVersion, testConnection,pcNotify, sendNotifySettings } = useKageon(host, notes.notify)
+    const { status, telemetry, error, errorCount, sendPin, launch, ask, confirm, reply, clearReply, apps, searchApps, mode, changeMode, messages, sendVoice, media, mediaKey, history, coreVersion, testConnection,pcNotify, sendNotifySettings } = useKageon(host, notes.notify)
     function runKey(k) {
       if (k.action.type === 'launch') launch(k.action.target)
       else ask(k.action.text)
@@ -87,8 +87,7 @@ function App() {
     }, [status, notes.pc, sendNotifySettings])
     if (!host) return <ConnectScreen onFound={saveHost} />
 
-  if (status === 'need_pin') return <PinScreen onSubmit={sendPin} error={error} />
-
+  if (status === 'need_pin') return <PinScreen onSubmit={sendPin} error={error} errorCount={errorCount} />
   if (status === 'offline' || status === 'connecting') {
     return <OfflineScreen starting={status === 'connecting'} host={host} onSearch={searchAgain} />
   }
