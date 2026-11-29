@@ -3,7 +3,8 @@
 <h1 align="center">Kageon</h1>
 
 <p align="center">
-  <b>A JARVIS-style voice assistant that runs 100% on your own PC, plus a Stream Deck-style control app for your tablet.</b><br>
+  <b>A JARVIS-style voice assistant that runs 100% on your own PC.</b><br>
+  Optional: a Stream Deck-style control app for your Android tablet.<br>
   No cloud, no subscription, no account. Your voice, screen and files never leave your machine.
 </p>
 
@@ -27,7 +28,7 @@ Say **"Hey Kageon"** and talk to your PC:
 - **"Remember that my games are on the D drive"** — long-term memory, stored locally
 - **"When I say *gaming time*, open Steam and Discord and switch to gaming mode"** — your own routines
 
-The **tablet app** sits next to your keyboard as a control deck: buttons for apps, games and websites, live CPU/GPU/RAM stats,
+Have an Android tablet? The **optional tablet app** sits next to your keyboard as a control deck: buttons for apps, games and websites, live CPU/GPU/RAM stats,
 media controls with what's playing, a talk button, your PC's notifications, and an OLED always-on display.
 
 <!-- TODO: tablet screenshots here (Deck, System, Theme, always-on display) -->
@@ -39,7 +40,7 @@ flowchart LR
     mic["🎙️ Mic"] --> wake["Wake word<br/>openWakeWord"]
     wake --> stt["Speech-to-text<br/>faster-whisper"]
     stt --> agent["Agent loop<br/>Qwen 3.5 via Ollama"]
-    tablet["📱 Tablet app<br/>React + Capacitor"] <-->|"WebSocket (Wi-Fi)"| agent
+    tablet["📱 Tablet app (optional)<br/>React + Capacitor"] <-.->|"WebSocket (Wi-Fi)"| agent
     agent <-->|"tool calls"| tools["PC tools<br/>apps · files · media · power · screen · memory"]
     agent --> tts["Text-to-speech<br/>Kyutai Pocket TTS"]
     tts --> spk["🔊 Speakers"]
@@ -115,7 +116,9 @@ Right-click it for **Pair a new device**, **Open log** and **Quit Kageon**. `sta
 
 In the `kageon` folder, run `git pull`, then `setup.bat` once (in case new packages were added), and restart Kageon.
 
-## Tablet app
+## Tablet app (optional)
+
+Kageon doesn't need the tablet: everything works by voice on the PC. The app is an extra for Android tablets.
 
 The app is in [`frontend/`](frontend) (React + Vite, packaged for Android with Capacitor). GitHub Actions builds a signed APK on every
 change (see the **Actions** tab → *Build Android APK* → *kageon-apk*). Because the signing key stays the same, new builds install
