@@ -174,8 +174,7 @@ def voice_checks(s, no_sound: bool) -> None:
         from openwakeword.utils import download_models
         from config import resolve_wake_model
         model, phrase, custom = resolve_wake_model(s.wake_word_model)
-        if not custom:
-            download_models([model])
+        download_models([model])   # also the shared audio models that custom wake words need
         Model(wakeword_models=[model], inference_framework="onnx")
         if custom:
             report(f"Wake word '{phrase}'", "PASS", model)

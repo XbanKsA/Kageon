@@ -323,14 +323,15 @@ class VoiceEngine:
         model, self.wake_phrase, custom = resolve_wake_model(self.s.wake_word_model)
         if custom:
             log.info("Wake word: custom model %s", model)
-        else:
-            if model == FALLBACK_WAKE_MODEL:
-                log.warning("Custom 'Hey Kageon' wake word not trained yet (models/hey_kageon.onnx missing) -- "
-                            "using the temporary built-in phrase '%s'", self.wake_phrase)
-            try:
-                download_models([model])   # built-in models only; no-op when already downloaded
-            except Exception as exc:
-                log.warning("Could not download wake-word model (%s); trying local copy", exc)
+        elif model == FALLBACK_WAKE_MODEL:
+            log.warning("Custom 'Hey Kageon' wake word not trained yet (models/hey_kageon.onnx missing) -- "
+                        "using the temporary built-in phrase '%s'", self.wake_phrase)
+        try:
+            # Always run: it also fetches openWakeWord's shared audio models, which custom models need too.
+            # A custom model's path matches no built-in name, so only those shared files are downloaded.
+            download_models([model])   # no-op when everything is already downloaded
+        except Exception as exc:
+            log.warning("Could not download wake-word files (%s); trying local copies", exc)
         self.status["wake_phrase"] = self.wake_phrase
         try:
             oww = Model(wakeword_models=[model], inference_framework="onnx")
