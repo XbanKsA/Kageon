@@ -77,6 +77,14 @@ def test_find_processes_never_returns_protected_or_self(dry_executor):
     found = dry_executor.find_processes("python")
     assert found == {}              # python is protected (that's us)
     assert dry_executor.find_processes("svchost") == {}
+def test_find_processes_ignores_lookalikes_of_protected(dry_executor, monkeypatch):
+    class P:
+        def __init__(self, pid, name):
+            self.info = {"pid": pid, "name": name}
+    fake = [P(9001, "svchost.exe"), P(9002, "SMSvcHost.exe"), P(9003, "Spotify.exe")]
+    monkeypatch.setattr("executor.psutil.process_iter", lambda attrs=None: iter(fake))
+    assert dry_executor.find_processes("svchost") == {}          # not SMSvcHost.exe (a Windows service)
+    assert dry_executor.find_processes("spotify") == {"Spotify.exe": [9003]}
 
 
 def test_resolve_site_and_browser():

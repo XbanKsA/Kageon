@@ -466,6 +466,8 @@ class Executor:
         q = normalize(ALIASES.get(normalize(query), query))
         tokens = [t for t in q.split() if len(t) >= 3]
         joined = q.replace(" ", "")
+        if joined.removesuffix(".exe") in PROTECTED_PROCESSES:
+            return {}   # never fall back to look-alikes of a protected name (svchost -> SMSvcHost.exe)
         me = os.getpid()
         try:
             parent = psutil.Process(me).ppid()
