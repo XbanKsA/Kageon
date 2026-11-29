@@ -61,7 +61,7 @@ flowchart LR
   inside allowed folders, nothing is ever permanently deleted or overwritten, and every file change can be undone.
 - **Secure pairing.** Pairing is closed by default. *Pair a new device* in the tray opens it for 2 minutes with a one-time PIN; the tablet then
   keeps a long random token (only its SHA-256 hash is stored). Wrong PINs close pairing after 5 tries.
-- **Tested.** 242 automated tests (pytest) cover the agent loop, tools, pairing, discovery, modes and the full WebSocket/HTTP protocol.
+- **Tested.** 240+ automated tests (pytest), run on every change with GitHub Actions, cover the agent loop, tools, pairing, discovery, modes and the full WebSocket/HTTP protocol.
 
 ## Requirements
 
