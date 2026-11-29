@@ -2,7 +2,7 @@
 Voice pipeline (runs entirely on the PC, works with the tablet off):
 
   mic --> openWakeWord ("Hey Kageon") --> record until silence --> faster-whisper (STT)
-      --> Kageon assistant --> edge-tts (speech) --> speakers
+      --> Kageon assistant --> Pocket TTS (speech, streamed) --> speakers
 
 All heavy libraries are imported lazily so the server still starts (voice disabled)
 if a voice dependency, the microphone, or the internet (edge-tts) is missing.
@@ -12,10 +12,10 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-import re
 import threading
 import time
-from typing import Awaitable, Callable
+from pathlib import Path
+from typing import Awaitable, Callable, Iterator
 
 from config import FALLBACK_WAKE_MODEL, resolve_wake_model
 
@@ -24,7 +24,7 @@ log = logging.getLogger("voice")
 SAMPLE_RATE = 16_000
 CHUNK = 1280                  # 80 ms @ 16 kHz (what openWakeWord expects)
 TTS_RATE = 24_000
-_ARABIC = re.compile(r"[؀-ۿ]")
+DEFAULT_VOICE = "george"
 
 
 def _add_nvidia_dll_dirs() -> None:
@@ -163,46 +163,77 @@ class STT:
 
 
 class TTS:
-    def __init__(self, voice: str, voice_arabic: str, cache_size: int = 200):
-        self.voice = voice
-        self.voice_arabic = voice_arabic
-        self._cache: dict[tuple[str, str], bytes] = {}     # repeated replies ("Opening Chrome.") play instantly
+    """Local text-to-speech with Kyutai's Pocket TTS: runs on the CPU (1 thread), no internet.
+    It streams: the first sound is ready ~0.1 s after the text, while the rest is still being made."""
+
+    def __init__(self, voice: str = DEFAULT_VOICE, cache_size: int = 200):
+        self.voice = voice or DEFAULT_VOICE
+        self.rate = TTS_RATE
+        self._model = None
+        self._state = None
+        self._lock = threading.Lock()          # one sentence at a time: the model isn't thread-safe
+        self._cache: dict[str, object] = {}    # repeated short replies ("Opening Chrome.") play instantly
         self._cache_size = cache_size
 
-    def pick_voice(self, text: str) -> str:
-        return self.voice_arabic if _ARABIC.search(text or "") else self.voice
-
-    async def synthesize(self, text: str) -> bytes:
-        key = (self.pick_voice(text), text)
-        if key in self._cache:
-            return self._cache[key]
-        mp3 = await self._synthesize(text, key[0])
-        if len(self._cache) >= self._cache_size:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[key] = mp3
-        return mp3
-
-    async def _synthesize(self, text: str, voice: str) -> bytes:
-        import edge_tts
-        comm = edge_tts.Communicate(text, voice)
-        audio = bytearray()
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                audio.extend(chunk["data"])
-        if not audio:
-            raise RuntimeError("edge-tts returned no audio")
-        return bytes(audio)
-
     @staticmethod
-    def play_mp3(mp3: bytes) -> None:
-        import miniaudio
+    def _voice_source(voice: str):
+        """A .wav/.mp3/.flac/.safetensors file clones that voice; anything else is a built-in voice name."""
+        path = Path(voice)
+        return path if path.suffix.lower() in (".wav", ".mp3", ".flac", ".safetensors") else voice
+
+    def load(self) -> None:
+        """Load the model and the voice (the first time downloads them). Does nothing if already loaded."""
+        with self._lock:
+            if self._model is not None:
+                return
+            from pocket_tts import TTSModel
+            t0 = time.perf_counter()
+            model = TTSModel.load_model()
+            try:
+                state = model.get_state_for_audio_prompt(self._voice_source(self.voice))
+            except Exception as exc:
+                log.warning("Voice '%s' could not be loaded (%s) -- using '%s'", self.voice, exc, DEFAULT_VOICE)
+                self.voice = DEFAULT_VOICE
+                state = model.get_state_for_audio_prompt(DEFAULT_VOICE)
+            self._model, self._state, self.rate = model, state, model.sample_rate
+            log.info("Voice ready: Pocket TTS, voice '%s' (%.1fs)", self.voice, time.perf_counter() - t0)
+
+    def stream(self, text: str) -> Iterator:
+        """The speech for `text` in small pieces, each as soon as it's ready (float32 numpy, mono, self.rate)."""
         import numpy as np
-        import sounddevice as sd
-        decoded = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16,
-                                   nchannels=1, sample_rate=TTS_RATE)
-        samples = np.frombuffer(decoded.samples, dtype=np.int16)
-        sd.play(samples, TTS_RATE)
-        sd.wait()
+        self.load()
+        cached = self._cache.get(text)
+        if cached is not None:
+            yield cached
+            return
+        pieces = []
+        with self._lock:
+            for chunk in self._model.generate_audio_stream(self._state, text):
+                piece = chunk.squeeze().numpy().astype(np.float32)
+                pieces.append(piece)
+                yield piece
+        if len(text) <= 80 and pieces:                     # only short replies repeat word for word
+            if len(self._cache) >= self._cache_size:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[text] = np.concatenate(pieces)
+
+    def synthesize(self, text: str):
+        """The whole speech for `text` at once (float32 numpy)."""
+        import numpy as np
+        return np.concatenate(list(self.stream(text)))
+
+    def wav(self, text: str) -> bytes:
+        """The speech for `text` as a WAV file (16-bit mono), e.g. for the tablet."""
+        import wave
+        import numpy as np
+        pcm = (np.clip(self.synthesize(text), -1.0, 1.0) * 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.rate)
+            w.writeframes(pcm.tobytes())
+        return buf.getvalue()
 
 
 def _beep():
@@ -226,9 +257,9 @@ class VoiceEngine:
         self.loop = loop
         self.on_command = on_command
         self.stt = STT(settings.whisper_model, settings.whisper_device, settings.speech_language, vram_reader)
-        self.tts = TTS(settings.tts_voice, settings.tts_voice_arabic)
+        self.tts = TTS(settings.tts_voice)
         self.status = {"enabled": settings.voice_enabled, "wake_word": "not started", "stt": "not loaded",
-                       "listening": False, "busy": False, "last_heard": None, "last_error": None}
+                       "tts": "not loaded","listening": False, "busy": False, "last_heard": None, "last_error": None}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._vad = None
@@ -248,20 +279,24 @@ class VoiceEngine:
 
     # ---------------------------------------------------------------- speaking
     def speak(self, text: str) -> float:
-        """Blocking: synthesize with edge-tts and play on the PC speakers. Returns synthesis time (s)."""
+        """Blocking: speak `text` on the PC speakers, playing each piece as soon as it's made.
+        Returns how long it took until the first sound (s)."""
         if not text:
             return 0.0
         t0 = time.perf_counter()
+        first = None
         try:
-            mp3 = asyncio.run_coroutine_threadsafe(self.tts.synthesize(text), self.loop).result(timeout=30)
-            synth = time.perf_counter() - t0
-            with self._speak_lock:
-                self.tts.play_mp3(mp3)
-            return synth
+            import sounddevice as sd
+            self.tts.load()
+            with self._speak_lock, sd.OutputStream(samplerate=self.tts.rate, channels=1, dtype="float32") as out:
+                for piece in self.tts.stream(text):
+                    if first is None:
+                        first = time.perf_counter() - t0
+                    out.write(piece.reshape(-1, 1))
         except Exception as exc:
             self.status["last_error"] = f"TTS: {exc}"
             log.warning("TTS failed (%s). Text was: %s", exc, text)
-            return time.perf_counter() - t0
+        return first if first is not None else time.perf_counter() - t0
 
     def announce(self, text: str) -> None:
         """Non-blocking: speak a notification (e.g. a mode change) in the background."""
@@ -310,8 +345,10 @@ class VoiceEngine:
             self._vad = None
             log.warning("VAD unavailable (%s) -- using volume-based end-of-speech detection", exc)
 
-        # Load Whisper in the background so first command isn't slow
+        # Load Whisper and the voice in the background so the first command isn't slow
         threading.Thread(target=self._preload_stt, daemon=True).start()
+        if self.s.speak_responses:
+            threading.Thread(target=self._preload_tts, daemon=True).start()
 
         noise_floor = 300.0
         while not self._stop.is_set():
@@ -345,6 +382,14 @@ class VoiceEngine:
             self.status["stt"] = f"ready ({self.stt.model_name} on {self.stt.device})"
         except Exception as exc:
             self.status["stt"] = f"error: {exc}"
+
+    def _preload_tts(self) -> None:
+        try:
+            self.tts.load()
+            self.status["tts"] = f"ready (Pocket TTS, voice {self.tts.voice})"
+        except Exception as exc:
+            self.status["tts"] = f"error: {exc}"
+            log.error("Voice output unavailable: %s", exc)
 
     def _is_speech(self, samples, threshold: float) -> bool:
         import numpy as np
@@ -402,13 +447,13 @@ class VoiceEngine:
                     return
                 resp = asyncio.run_coroutine_threadsafe(self.on_command(text), self.loop).result(timeout=180)
                 t3 = time.perf_counter()
-                synth = 0.0
+                first = 0.0
                 if self.s.speak_responses and resp.get("reply"):
-                    synth = self.speak(resp["reply"])
-                log.info("Timing: you spoke %.1fs | speech-to-text %.2fs (%s) | Kageon %.2fs (%s) | voice %.2fs | "
+                    first = self.speak(resp["reply"])
+                log.info("Timing: you spoke %.1fs | speech-to-text %.2fs (%s) | Kageon %.2fs (%s) | first sound %.2fs | "
                          "reply started %.1fs after you stopped talking",
-                         t1 - t0, t2 - t1, self.stt.device, t3 - t2, resp.get("via", "?"), synth,
-                         (t2 - t1) + (t3 - t2) + synth + self.s.end_silence_ms / 1000)
+                         t1 - t0, t2 - t1, self.stt.device, t3 - t2, resp.get("via", "?"), first,
+                         (t2 - t1) + (t3 - t2) + first + self.s.end_silence_ms / 1000)
                 if resp.get("status") not in ("needs_confirmation", "needs_choice", "needs_clarification"):
                     return
         except Exception as exc:

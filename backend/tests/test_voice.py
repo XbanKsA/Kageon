@@ -1,14 +1,44 @@
 import asyncio
+import io
+import sys
+import types
+import wave
+from pathlib import Path
+
+import numpy as np
 
 from config import Settings
 from voice import STT, TTS, VoiceEngine, cuda_usable
 
 
-def test_voice_picked_by_language():
-    t = TTS("en-GB-RyanNeural", "ar-SA-HamedNeural")
-    assert t.pick_voice("Opening Spotify.") == "en-GB-RyanNeural"
-    assert t.pick_voice("جاري فتح سبوتيفاي.") == "ar-SA-HamedNeural"
+class Chunk:
+    """Looks like the torch tensors Pocket TTS yields (.squeeze().numpy())."""
+    def __init__(self, n):
+        self.a = np.full(n, 0.1, dtype=np.float32)
 
+    def squeeze(self):
+        return self
+
+    def numpy(self):
+        return self.a
+
+
+class FakePocket:
+    sample_rate = 24_000
+
+    def __init__(self):
+        self.calls = []
+
+    def generate_audio_stream(self, state, text):
+        self.calls.append(text)
+        for _ in range(3):
+            yield Chunk(2400)                       # 3 pieces of 0.1 s
+
+
+def fake_tts(voice="george"):
+    t = TTS(voice)
+    t._model, t._state = FakePocket(), {}          # skip load(): no download, no PyTorch
+    return t
 
 def test_cuda_check_never_raises():
     ok, why = cuda_usable()
@@ -54,20 +84,6 @@ def test_voice_disabled_does_not_start():
     eng = VoiceEngine(s, asyncio.new_event_loop(), on_command=None)
     eng.start()
     assert "disabled" in eng.status["wake_word"] and eng._thread is None
-
-
-async def test_tts_cache_reuses_audio(monkeypatch):
-    tts = TTS("en-GB-RyanNeural", "ar-SA-HamedNeural")
-    calls = []
-
-    async def fake(text, voice):
-        calls.append((text, voice))
-        return b"mp3:" + text.encode()
-    monkeypatch.setattr(tts, "_synthesize", fake)
-    assert await tts.synthesize("Opening Chrome.") == b"mp3:Opening Chrome."
-    assert await tts.synthesize("Opening Chrome.") == b"mp3:Opening Chrome."
-    assert len(calls) == 1
-
 
 def test_end_of_speech_detection_with_vad():
     """Feed the recorder: silence, 'speech', silence -> it must stop shortly after speech ends."""
@@ -140,3 +156,68 @@ def test_wake_model_explicit_values(tmp_path):
     model, phrase, custom = config.resolve_wake_model(str(f))
     assert model == str(f) and phrase == "Hey Shadow" and custom
     assert config.resolve_wake_model("alexa") == ("alexa", "Alexa", False)
+
+
+
+def test_tts_streams_pieces_and_caches_short_replies():
+    t = fake_tts()
+    assert [len(p) for p in t.stream("Opening Chrome.")] == [2400, 2400, 2400]
+    again = list(t.stream("Opening Chrome."))
+    assert len(again) == 1 and len(again[0]) == 7200         # from the cache, in one piece
+    assert t._model.calls == ["Opening Chrome."]             # made only once
+
+
+def test_long_replies_are_not_cached():
+    t = fake_tts()
+    long = "Your PC is running fine. The GPU is at sixty eight degrees, which is normal under load."
+    list(t.stream(long))
+    list(t.stream(long))
+    assert t._model.calls == [long, long]
+
+
+def test_wav_is_a_real_wav_file():
+    with wave.open(io.BytesIO(fake_tts().wav("Hi."))) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (1, 2, 24_000, 7200)
+
+
+def test_voice_can_be_a_name_or_a_file_to_clone():
+    assert TTS._voice_source("george") == "george"
+    assert TTS._voice_source("C:/voices/me.wav") == Path("C:/voices/me.wav")
+
+
+def test_unknown_voice_falls_back_to_george(monkeypatch):
+    class Model(FakePocket):
+        @classmethod
+        def load_model(cls):
+            return cls()
+
+        def get_state_for_audio_prompt(self, voice):
+            if voice != "george":
+                raise ValueError("no such voice")
+            return {}
+    monkeypatch.setitem(sys.modules, "pocket_tts", types.SimpleNamespace(TTSModel=Model))
+    t = TTS("en-GB-RyanNeural")                    # an old edge-tts voice name left in .env
+    t.load()
+    assert t.voice == "george"
+
+
+def test_speak_plays_each_piece_as_it_comes(monkeypatch):
+    written = []
+
+    class Out:
+        def __init__(self, **kw):
+            assert kw["samplerate"] == 24_000 and kw["channels"] == 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def write(self, data):
+            written.append(data.shape)
+    monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace(OutputStream=Out))
+    eng = VoiceEngine(Settings(), asyncio.new_event_loop(), on_command=None)
+    eng.tts = fake_tts()
+    first = eng.speak("Opening Chrome.")
+    assert written == [(2400, 1)] * 3 and 0 <= first < 1

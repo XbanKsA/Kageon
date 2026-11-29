@@ -431,10 +431,10 @@ def create_app(settings: Settings | None = None, llm: OllamaClient | None = None
     @app.get("/api/tts")
     async def tts(text: str, _=Depends(require_token)):
         try:
-            mp3 = await st.voice.tts.synthesize(text[:1000])
+            wav = await asyncio.to_thread(st.voice.tts.wav, text[:1000])
         except Exception as exc:
-            raise HTTPException(502, f"TTS failed (internet needed for edge-tts): {exc}")
-        return Response(content=mp3, media_type="audio/mpeg")
+            raise HTTPException(502, f"TTS failed: {exc}")
+        return Response(content=wav, media_type="audio/wav")
 
     # ------------------------------------------------------------------ WebSocket
     @app.websocket("/ws")

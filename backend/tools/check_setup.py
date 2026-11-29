@@ -212,16 +212,22 @@ def voice_checks(s, no_sound: bool) -> None:
 
     # TTS
     try:
-        tts = TTS(s.tts_voice, s.tts_voice_arabic)
-        mp3 = asyncio.run(tts.synthesize("All systems online. Kageon voice check complete."))
-        report("Text-to-speech (edge-tts)", "PASS", f"{len(mp3) // 1024} KB, voice {s.tts_voice}")
+        tts = TTS(s.tts_voice)
+        print(f"  {D}Loading the voice (first time downloads it)...{X}")
+        tts.load()
+        t0 = time.time()
+        audio = tts.synthesize("All systems online. Kageon voice check complete.")
+        report("Text-to-speech (Pocket TTS)", "PASS",
+               f"voice {tts.voice}, {len(audio) / tts.rate:.1f}s of speech made in {time.time() - t0:.1f}s")
         if not no_sound:
-            tts.play_mp3(mp3)
+            import sounddevice as sd
+            sd.play(audio, tts.rate)
+            sd.wait()
             ans = input(f"  {C}Did you hear Kageon speak? [y/n] {X}").strip().lower()
             report("Speaker playback", "PASS" if ans.startswith("y") else "FAIL",
                    "" if ans.startswith("y") else "check Windows default output device")
     except Exception as exc:
-        report("Text-to-speech (edge-tts)", "FAIL", f"{exc} (edge-tts needs internet)")
+        report("Text-to-speech (Pocket TTS)", "FAIL", str(exc))
 
 
 if __name__ == "__main__":

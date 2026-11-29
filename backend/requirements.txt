@@ -20,8 +20,7 @@ winrt-Windows.Foundation.Collections>=3.0; sys_platform == "win32"
 # --- voice (wake word, speech-to-text, text-to-speech) ---
 numpy>=1.26
 sounddevice>=0.4.6
-miniaudio>=1.59
 openwakeword>=0.6.0
 faster-whisper>=1.0.3
 av>=11,<19                  # PyAV 19 breaks faster-whisper's audio decoding (tested)
-edge-tts>=6.1.10
+pocket-tts>=4.0             # Kageon's voice: Kyutai Pocket TTS, local on the CPU (installs CPU PyTorch)

@@ -180,8 +180,8 @@ class Settings:
     stt_language: str = field(default_factory=lambda: _get("STT_LANGUAGE", ""))  # blank = see ENGLISH_ONLY
     # true = always transcribe speech as English (no wrong-language guesses). false = auto-detect (EN/AR)
     english_only: bool = field(default_factory=lambda: _get_bool("ENGLISH_ONLY", True))
-    tts_voice: str = field(default_factory=lambda: _get("TTS_VOICE", "en-GB-RyanNeural"))
-    tts_voice_arabic: str = field(default_factory=lambda: _get("TTS_VOICE_ARABIC", "ar-SA-HamedNeural"))
+    # Pocket TTS voice: a built-in name (george, jane, alba, jean, ...) or a .wav file to clone
+    tts_voice: str = field(default_factory=lambda: _get("TTS_VOICE", "george"))
     speak_responses: bool = field(default_factory=lambda: _get_bool("SPEAK_RESPONSES", True))
 
     @property
