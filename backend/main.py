@@ -33,7 +33,6 @@ import json
 import logging
 import sys
 from contextlib import asynccontextmanager
-from turtle import st
 from typing import Callable
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
