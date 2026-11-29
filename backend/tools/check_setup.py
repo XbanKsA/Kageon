@@ -56,9 +56,10 @@ def main() -> int:
            "" if v >= (3, 11) else "need Python 3.11 or newer")
     for mod, pip_name in [("fastapi", "fastapi"), ("uvicorn", "uvicorn"), ("httpx", "httpx"),
                           ("websockets", "websockets"), ("psutil", "psutil"), ("pynvml", "nvidia-ml-py"),
-                          ("numpy", "numpy"), ("sounddevice", "sounddevice"), ("miniaudio", "miniaudio"),
+                          ("numpy", "numpy"), ("sounddevice", "sounddevice"),
                           ("openwakeword", "openwakeword"), ("faster_whisper", "faster-whisper"),
-                          ("edge_tts", "edge-tts"), ("pystray", "pystray"), ("send2trash", "send2trash")]:
+                          ("torch", "pocket-tts"), ("pocket_tts", "pocket-tts"),
+                          ("pystray", "pystray"), ("send2trash", "send2trash")]:
         try:
             importlib.import_module(mod)
             report(f"import {mod}", "PASS")
@@ -92,7 +93,8 @@ def main() -> int:
                 report(f"{role} {model}", "PASS")
             else:
                 report(f"{role} {model}", "FAIL" if role != "Fallback model" else "WARN", f"run:  ollama pull {model}")
-        from assistant import INTENT_SCHEMA, SYSTEM_PROMPT
+        from agent_tools import TOOLS
+        from assistant import SYSTEM_PROMPT
         for model in (s.model_gaming, s.model_normal):
             if full(model) not in installed:
                 continue
@@ -102,11 +104,12 @@ def main() -> int:
                 asyncio.run(llm.warm(model))
                 load_s = time.time() - t0
                 t1 = time.time()
-                out = asyncio.run(llm.chat([{"role": "system", "content": SYSTEM_PROMPT},
-                                            {"role": "user", "content": "open notepad"}],
-                                           schema=INTENT_SCHEMA, think=False))
-                report(f"{model} answers (thinking off)", "PASS" if '"open_app"' in out.replace(" ", "") else "WARN",
-                       f"load {load_s:.1f}s, reply {time.time() - t1:.1f}s: {out[:70]}")
+                msg = asyncio.run(llm.chat_tools([{"role": "system", "content": SYSTEM_PROMPT},
+                                                  {"role": "user", "content": "open notepad"}],
+                                                 TOOLS, think=False))
+                calls = [c["function"]["name"] for c in msg.get("tool_calls") or []]
+                report(f"{model} uses tools (thinking off)", "PASS" if "open" in calls else "WARN",
+                       f"load {load_s:.1f}s, reply {time.time() - t1:.1f}s, called: {', '.join(calls) or 'no tool'}")
             except Exception as exc:
                 report(f"{model} answers", "FAIL", str(exc))
             finally:
