@@ -71,8 +71,8 @@ backend/
 
 ```bat
 :: 1. Get the code
-git clone https://github.com/XbanKsA/ai-command-center.git
-cd ai-command-center\backend
+git clone https://github.com/XbanKsA/kageon.git
+cd kageon\backend
 
 :: 2. Pull the AI models (Ollama must be running, it starts with Windows after install)
 ollama pull qwen3.5:9b
@@ -112,7 +112,7 @@ After updating from an older version, run `pip install -r requirements.txt` (or 
 package, then `startup_on.bat` once so the shortcut uses the new window-less start.
 
 ### Getting updates
-Inside the `ai-command-center` folder, run `git pull` (or click **Sync / Pull** in VS Code's Source Control panel), then restart Kageon.
+Inside the `kageon` folder, run `git pull` (or click **Sync / Pull** in VS Code's Source Control panel), then restart Kageon.
 
 ---
 
